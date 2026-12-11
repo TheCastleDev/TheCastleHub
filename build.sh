@@ -7,7 +7,7 @@ OUT="$ROOT/build"
 APP="$OUT/TheCastlesGamingHub.app"
 BIN="$APP/Contents/MacOS/TheCastlesGamingHub"
 SDK="${SDKROOT:-/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk}"
-CLI="$OUT/castlehub"
+CLI="$OUT/thecastlegub"
 
 mkdir -p "$APP/Contents/MacOS" "$OUT"
 rm -f "$BIN" "$CLI"

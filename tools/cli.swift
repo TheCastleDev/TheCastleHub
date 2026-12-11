@@ -2,14 +2,14 @@ import Foundation
 
 func usage() {
     print("""
-    castlehub - TheCastle's GamingHub CLI
+    thecastlegub - TheCastle's GamingHub CLI
 
     Uso:
-      castlehub status
-      castlehub runtimes
-      castlehub huds
-      castlehub games
-      castlehub launch <game-id|name>
+      thecastlegub status
+      thecastlegub runtimes
+      thecastlegub huds
+      thecastlegub games
+      thecastlegub launch <game-id|name>
     """)
 }
 

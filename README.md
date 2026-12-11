@@ -33,9 +33,9 @@ Hub central (macOS) de la colección **TheCastle’s GamingHub**: un conjunto de
 ## CLI
 
 ```bash
-./build/castlehub status
-./build/castlehub games
-./build/castlehub launch <game-id>
+./build/thecastlegub status
+./build/thecastlegub games
+./build/thecastlegub launch <game-id>
 ```
 
 ## Seguridad / filosofía
