@@ -1,42 +1,68 @@
 import Foundation
 
-struct GameProfile: Codable, Identifiable, Hashable {
-    var id: String = UUID().uuidString
-    var name: String
-    var executable: String
-    var prefixPath: String
-    var runtimePath: String = ""      // ruta al runtime MacProt (root)
-    var arguments: String = ""
-    var envExtra: String = ""          // "KEY=VAL KEY2=VAL2"
-    var enableHidraw: Bool = true
-    var dxvkHud: String = ""           // ej fps,frametimes
-    var metalHud: Bool = false         // MTL_HUD_ENABLED=1
-    var useTheCastleHUD: Bool = false
-    var createdAt: Date = Date()
-}
-
-struct MacProtRuntime: Codable, Identifiable, Hashable {
+struct HubProject: Codable, Identifiable, Hashable {
+    var id: String { fullName }
     let name: String
-    let path: String
-    let winePath: String
-    var id: String { path }
-}
+    let fullName: String
+    let description: String
+    let htmlURL: String
+    let homepage: String?
+    let language: String
+    let topics: [String]
+    let updatedAt: Date?
+    let isPrivate: Bool
+    let stargazersCount: Int
 
-struct HudInstall: Codable, Identifiable, Hashable {
-    let name: String
-    let path: String
-    var id: String { path }
+    var localPath: String? = nil
+
+    var displayDescription: String {
+        let d = description.trimmingCharacters(in: .whitespacesAndNewlines)
+        return d.isEmpty ? "Proyecto gaming de TheCastleDev" : d
+    }
+
+    var shortUpdated: String {
+        guard let updatedAt else { return "—" }
+        let f = RelativeDateTimeFormatter()
+        f.unitsStyle = .abbreviated
+        f.locale = Locale(identifier: "es_ES")
+        return f.localizedString(for: updatedAt, relativeTo: Date())
+    }
+
+    var primaryTopic: String {
+        let preferred = ["macos", "wine", "proton", "hud", "launcher", "swift", "game"]
+        return topics.first(where: { preferred.contains($0) }) ?? topics.first(where: { $0 != "gaming" }) ?? "gaming"
+    }
+
+    var symbol: String {
+        let n = name.lowercased()
+        if n.contains("hud") { return "gauge.with.dots.needle.67percent" }
+        if n.contains("macprot") || n.contains("proton") || n.contains("wine") { return "shippingbox.fill" }
+        if n.contains("hub") || n.contains("launcher") { return "square.grid.2x2.fill" }
+        if n.contains("engine") { return "cube.transparent.fill" }
+        if n.contains("game") { return "gamecontroller.fill" }
+        return "sparkles"
+    }
+
+    var accentKey: String {
+        let n = name.lowercased()
+        if n.contains("hud") { return "hud" }
+        if n.contains("macprot") { return "macprot" }
+        if n.contains("hub") { return "hub" }
+        return "default"
+    }
 }
 
 struct HubSettings: Codable {
-    var games: [GameProfile] = []
-    var defaultRuntimePath: String = ""
-    var theCastleHUDPath: String = ""
-    var nvkIcdPath: String = "/Library/GPUBundles/nvmtl/nvk_icd.json"
-    var lastSelectedGameID: String = ""
+    var pinned: [String] = []
+    var localRoots: [String] = [
+        NSHomeDirectory() + "/Documents/Programacion/Generic",
+        NSHomeDirectory() + "/Documents/Programacion"
+    ]
+    var lastRefresh: Date? = nil
 
     static let supportDir = NSHomeDirectory() + "/Library/Application Support/TheCastlesGamingHub"
     static let configPath = supportDir + "/config.json"
+    static let cachePath = supportDir + "/projects-cache.json"
 
     static func load() -> HubSettings {
         guard let data = try? Data(contentsOf: URL(fileURLWithPath: configPath)),
@@ -50,6 +76,7 @@ struct HubSettings: Codable {
         try FileManager.default.createDirectory(atPath: Self.supportDir, withIntermediateDirectories: true)
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        enc.dateEncodingStrategy = .iso8601
         let data = try enc.encode(self)
         try data.write(to: URL(fileURLWithPath: Self.configPath), options: .atomic)
     }

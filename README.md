@@ -1,27 +1,22 @@
 # TheCastle's GamingHub
 
-Hub central (macOS) de la colección **TheCastle’s GamingHub**: un conjunto de proyectos separados (cada uno con su propio repo) para jugar en Mac, con foco en Hackintosh Intel/NVK pero diseñado para convivir también con Apple Silicon.
+Hub nativo de macOS (SwiftUI) para gestionar **mis proyectos de gaming** de TheCastleDev — un “launcher” de proyectos (estilo colección), no un gestor para lanzar juegos.
 
-## Proyectos de la colección
+## Qué hace
 
-| Proyecto | Repo | Rol |
-|---|---|---|
-| **TheCastlesGamingHub** (este) | `TheCastleDev/TheCastlesGamingHub` | Hub/launcher: perfiles de juego, detección de herramientas, lanzamiento con MacProt y HUD. |
-| **MacProt** | `TheCastleDev/MacProt` | Runtime tipo Proton (Wine + parches GE) usando NVK/NullMoth (sin MoltenVK). |
-| **TheCastleHUD** | `TheCastleDev/TheCastleHUD` | HUD nativo para macOS (FPS/frametime/métricas) pensado para juegos/Wine/DXVK/Metal. |
+- Lista automáticamente los repos de GitHub de **TheCastleDev** que tengan el topic **`gaming`**.
+- Muestra estado local (si el repo está clonado en tu Mac), descripción, lenguaje, topics y última actualización.
+- Permite fijar proyectos, buscar, abrir en GitHub, abrir carpeta local, abrir Terminal y copiar el comando `git clone`.
+- Guarda caché local para funcionar sin conexión.
 
-> Repos separados a propósito (como crates/proyectos independientes): cada uno evoluciona y se versiona por su cuenta.
+## Proyectos (tag `gaming`)
 
-## Qué hace el Hub (v0.1)
+Ejemplos actuales de la colección:
+- **MacProt** — runtime tipo Proton (Wine + parches GE) con NVK/NullMoth para macOS.
+- **TheCastleHUD** — HUD nativo para macOS (FPS/frametime/overlay).
+- **TheCastlesGamingHub** — este hub.
 
-- Detecta runtimes/herramientas de **MacProt** instalados.
-- Detecta **TheCastleHUD** (app/bin) si está instalado.
-- Gestiona perfiles de juego (ejecutable, prefijo, args, variables).
-- Lanza juegos con el runtime de MacProt y variables útiles:
-  - `VK_ICD_FILENAMES` / `VK_DRIVER_FILES` (NVK NullMoth)
-  - `PROTON_ENABLE_HIDRAW=1` (mandos en macOS/Wine)
-  - `DXVK_HUD` / `MTL_HUD_ENABLED` opcionales
-  - hook/env para TheCastleHUD (cuando esté disponible)
+Para que un repo aparezca, añádele el topic `gaming` en GitHub (y debe pertenecer a `TheCastleDev`).
 
 ## Compilar
 
@@ -32,14 +27,21 @@ Hub central (macOS) de la colección **TheCastle’s GamingHub**: un conjunto de
 
 ## CLI
 
+La CLI se llama **`thecastlegub`**:
+
 ```bash
 ./build/thecastlegub status
-./build/thecastlegub games
-./build/thecastlegub launch <game-id>
+./build/thecastlegub projects
+./build/thecastlegub refresh
+./build/thecastlegub open MacProt
+./build/thecastlegub clone TheCastleHUD
 ```
 
-## Seguridad / filosofía
+## Configuración / caché
 
-- No modifica EFI, NVRAM, SIP, kexts ni drivers.
-- No promete FPS; distingue “acelerado” de “nativo”.
-- Configuración en `~/Library/Application Support/TheCastlesGamingHub/`.
+- Config: `~/Library/Application Support/TheCastlesGamingHub/config.json`
+- Caché de proyectos: `~/Library/Application Support/TheCastlesGamingHub/projects-cache.json`
+
+## Nota
+
+Este proyecto es el hub de la colección; cada proyecto (MacProt, TheCastleHUD, etc.) tiene su propio repositorio.
