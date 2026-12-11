@@ -4,76 +4,107 @@ import AppKit
 @MainActor
 final class HubModel: ObservableObject {
     @Published var settings: HubSettings = .load()
-    @Published var runtimes: [MacProtRuntime] = []
-    @Published var huds: [HudInstall] = []
-    @Published var selectedGameID: String = ""
+    @Published var projects: [HubProject] = []
+    @Published var selectedProjectID: String = ""
+    @Published var search: String = ""
+    @Published var filter: ProjectFilter = .all
     @Published var status: String = ""
-    @Published var log: String = ""
+    @Published var loading: Bool = false
+    @Published var lastError: String = ""
+
+    enum ProjectFilter: String, CaseIterable, Identifiable {
+        case all = "Todos"
+        case local = "Locales"
+        case remote = "Solo GitHub"
+        case pinned = "Fijados"
+        var id: String { rawValue }
+    }
 
     init() {
-        refresh()
-        selectedGameID = settings.lastSelectedGameID
+        let cached = GitHubProjects.loadCache()
+        let base = cached.isEmpty ? Detector.knownLocalProjects(roots: settings.localRoots) : cached
+        projects = Detector.resolveLocalPaths(for: base, roots: settings.localRoots)
+        selectedProjectID = projects.first?.id ?? ""
+        status = cached.isEmpty ? "Mostrando proyectos conocidos. Pulsa Refrescar para leer GitHub (tag gaming)." : "Cargado desde caché (\(projects.count))."
+        Task { await refresh() }
     }
 
-    var selectedGame: GameProfile? {
-        get { settings.games.first { $0.id == selectedGameID } }
-        set {
-            guard let newValue else { return }
-            if let idx = settings.games.firstIndex(where: { $0.id == newValue.id }) {
-                settings.games[idx] = newValue
-                persist()
+    var filteredProjects: [HubProject] {
+        var list = projects
+        switch filter {
+        case .all: break
+        case .local: list = list.filter { $0.localPath != nil }
+        case .remote: list = list.filter { $0.localPath == nil }
+        case .pinned: list = list.filter { settings.pinned.contains($0.id) }
+        }
+        let q = search.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !q.isEmpty {
+            list = list.filter {
+                $0.name.lowercased().contains(q) ||
+                $0.description.lowercased().contains(q) ||
+                $0.topics.joined(separator: " ").lowercased().contains(q)
             }
         }
+        return list
     }
 
-    func refresh() {
-        runtimes = Detector.macProtRuntimes()
-        huds = Detector.theCastleHUDInstalls()
-        if settings.defaultRuntimePath.isEmpty {
-            settings.defaultRuntimePath = runtimes.first?.path ?? ""
+    var featured: [HubProject] {
+        let pinned = projects.filter { settings.pinned.contains($0.id) }
+        if !pinned.isEmpty { return Array(pinned.prefix(4)) }
+        return Array(projects.prefix(4))
+    }
+
+    var selectedProject: HubProject? { projects.first { $0.id == selectedProjectID } }
+
+    func refresh() async {
+        loading = true
+        lastError = ""
+        defer { loading = false }
+        do {
+            let fetched = try await GitHubProjects.fetchGamingProjects(user: "TheCastleDev")
+            var merged = Detector.resolveLocalPaths(for: fetched, roots: settings.localRoots)
+            if merged.isEmpty {
+                merged = Detector.resolveLocalPaths(for: Detector.knownLocalProjects(roots: settings.localRoots), roots: settings.localRoots)
+                status = "No hay repos públicos con topic 'gaming' en TheCastleDev. Mostrando proyectos conocidos."
+            } else {
+                status = "Sincronizado con GitHub: \(merged.count) proyectos con tag gaming."
+            }
+            projects = merged
+            GitHubProjects.saveCache(merged)
+            settings.lastRefresh = Date()
+            persist()
+            if selectedProjectID.isEmpty || !projects.contains(where: { $0.id == selectedProjectID }) {
+                selectedProjectID = projects.first?.id ?? ""
+            }
+        } catch {
+            lastError = error.localizedDescription
+            // fallback a caché/conocidos
+            let cached = GitHubProjects.loadCache()
+            let base = cached.isEmpty ? Detector.knownLocalProjects(roots: settings.localRoots) : cached
+            projects = Detector.resolveLocalPaths(for: base, roots: settings.localRoots)
+            status = "Sin conexión/API GitHub. Mostrando caché/local."
+            if selectedProjectID.isEmpty { selectedProjectID = projects.first?.id ?? "" }
         }
-        if settings.theCastleHUDPath.isEmpty {
-            settings.theCastleHUDPath = huds.first?.path ?? ""
-        }
-        if selectedGameID.isEmpty { selectedGameID = settings.games.first?.id ?? "" }
-        status = "Runtimes MacProt: \(runtimes.count) · HUDs: \(huds.count) · Juegos: \(settings.games.count)"
     }
 
     func persist() {
-        settings.lastSelectedGameID = selectedGameID
-        do { try settings.save() } catch { status = "Error guardando config: \(error.localizedDescription)" }
+        do { try settings.save() } catch { lastError = "No se pudo guardar config: \(error.localizedDescription)" }
     }
 
-    func addGame() {
-        var g = GameProfile(name: "Nuevo juego", executable: "", prefixPath: HubSettings.supportDir + "/Prefixes/NuevoJuego")
-        g.runtimePath = settings.defaultRuntimePath
-        settings.games.append(g)
-        selectedGameID = g.id
+    func togglePin(_ project: HubProject) {
+        if let i = settings.pinned.firstIndex(of: project.id) { settings.pinned.remove(at: i) }
+        else { settings.pinned.append(project.id) }
         persist()
     }
 
-    func deleteSelected() {
-        settings.games.removeAll { $0.id == selectedGameID }
-        selectedGameID = settings.games.first?.id ?? ""
-        persist()
-    }
+    func isPinned(_ project: HubProject) -> Bool { settings.pinned.contains(project.id) }
 
-    func updateSelected(_ mutate: (inout GameProfile) -> Void) {
-        guard let idx = settings.games.firstIndex(where: { $0.id == selectedGameID }) else { return }
-        mutate(&settings.games[idx])
-        persist()
-    }
-
-    func launchSelected() {
-        guard let game = selectedGame else { status = "No hay juego seleccionado."; return }
-        do {
-            let result = try Launcher.launch(game: game, settings: settings)
-            let cmd = result.command.map { $0.contains(" ") ? "\"\($0)\"" : $0 }.joined(separator: " ")
-            log = "PID \(result.pid ?? -1)\n\(cmd)\n\nENV:\n" + result.environment.keys.sorted().map { "\($0)=\(result.environment[$0] ?? "")" }.joined(separator: "\n")
-            status = "Lanzado \(game.name) (PID \(result.pid ?? -1)). Log: \(HubSettings.supportDir)/last-launch.log"
-        } catch {
-            status = "Error al lanzar: \(error.localizedDescription)"
-        }
+    func openGitHub(_ project: HubProject) { ProjectActions.openURL(project.htmlURL) }
+    func openLocal(_ project: HubProject) { if let p = project.localPath { ProjectActions.openPath(p) } }
+    func openTerminal(_ project: HubProject) { if let p = project.localPath { ProjectActions.openTerminal(at: p) } }
+    func copyClone(_ project: HubProject) {
+        ProjectActions.copyToClipboard("git clone " + ProjectActions.gitCloneURL(for: project))
+        status = "Comando git clone copiado para \(project.name)."
     }
 
     func revealConfig() {

@@ -7,8 +7,16 @@ struct TheCastlesGamingHubApp: App {
         WindowGroup {
             ContentView()
                 .environmentObject(model)
-                .frame(minWidth: 980, minHeight: 640)
+                .frame(minWidth: 1120, minHeight: 720)
         }
-        .windowStyle(.titleBar)
+        .windowStyle(.hiddenTitleBar)
+        .commands {
+            CommandGroup(replacing: .newItem) {}
+            CommandMenu("Proyectos") {
+                Button("Refrescar desde GitHub") {
+                    Task { await model.refresh() }
+                }.keyboardShortcut("r", modifiers: [.command])
+            }
+        }
     }
 }
