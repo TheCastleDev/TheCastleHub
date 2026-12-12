@@ -241,9 +241,9 @@ final class HubModel: ObservableObject {
         guard !workingIDs.contains(project.id) else { return }
         let confirm = NSAlert()
         confirm.messageText = "Parchear Steam con Millennial"
-        confirm.informativeText = "Esto cerrará Steam, ejecutará scripts/macos/install_macos.sh y volverá a abrir Steam al terminar. Puede modificar la instalación de Steam.\n\n¿Continuar?"
+        confirm.informativeText = "Esto hará backup del binario original de Steam (~/Library/Application Support/TheCastleHub/Backups/Steam/), cerrará Steam, aplicará Millennium sobre /Applications/Steam.app (modo overlap, conserva el bundle de Steam para Unity) y volverá a abrir Steam al terminar.\n\n¿Continuar?"
         confirm.alertStyle = .warning
-        confirm.addButton(withTitle: "Cerrar, parchear e iniciar")
+        confirm.addButton(withTitle: "Backup + Parchear + Iniciar")
         confirm.addButton(withTitle: "Cancelar")
         guard confirm.runModal() == .alertFirstButtonReturn else { return }
 
@@ -263,6 +263,31 @@ final class HubModel: ObservableObject {
             case .failure(let e):
                 lastError = e.localizedDescription
                 status = "Error al parchear Steam."
+            }
+            refreshLocalState()
+        }
+    }
+
+    func restoreSteamOriginal(_ project: HubProject) {
+        guard !workingIDs.contains(project.id) else { return }
+        let confirm = NSAlert()
+        confirm.messageText = "Restaurar Steam original"
+        confirm.informativeText = "Esto cerrará Steam y restaurará el binario original desde el backup del hub. No borra el backup."
+        confirm.alertStyle = .warning
+        confirm.addButton(withTitle: "Restaurar original")
+        confirm.addButton(withTitle: "Cancelar")
+        guard confirm.runModal() == .alertFirstButtonReturn else { return }
+        workingIDs.insert(project.id)
+        status = "Restaurando Steam original..."
+        Task {
+            let res = await Task.detached(priority: .userInitiated) { () -> Result<String, Error> in
+                do { return .success(try ProjectActions.restoreSteamOriginal()) }
+                catch { return .failure(error) }
+            }.value
+            workingIDs.remove(project.id)
+            switch res {
+            case .success(let out): status = out
+            case .failure(let e): lastError = e.localizedDescription; status = "Error restaurando Steam original."
             }
             refreshLocalState()
         }

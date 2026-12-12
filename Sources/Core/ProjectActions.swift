@@ -206,6 +206,28 @@ enum ProjectActions {
         }
 
         var log = ""
+        // 0) Backup del Steam original (hub) antes de tocar nada.
+        let steamApp = "/Applications/Steam.app"
+        let steamBin = steamApp + "/Contents/MacOS/steam_osx"
+        let backupRoot = NSHomeDirectory() + "/Library/Application Support/TheCastleHub/Backups/Steam"
+        let backupBin = backupRoot + "/steam_osx.original"
+        let fm = FileManager.default
+        if fm.fileExists(atPath: steamBin) {
+            try? fm.createDirectory(atPath: backupRoot, withIntermediateDirectories: true)
+            if !fm.fileExists(atPath: backupBin) {
+                do {
+                    try fm.copyItem(atPath: steamBin, toPath: backupBin)
+                    log += "Backup Steam original (hub): \(backupBin)\n"
+                } catch {
+                    log += "AVISO: no se pudo crear backup del binario de Steam: \(error.localizedDescription)\n"
+                }
+            } else {
+                log += "Backup Steam original ya existía: \(backupBin)\n"
+            }
+        } else {
+            log += "AVISO: no se encontró binario de Steam para backup en \(steamBin)\n"
+        }
+
         // 1) Cerrar Steam (pedido explícito del usuario)
         _ = try? run("/usr/bin/osascript", ["-e", "tell application id \"com.valvesoftware.steam\" to quit"])
         _ = try? run("/usr/bin/osascript", ["-e", "tell application \"Steam\" to quit"])
@@ -217,9 +239,9 @@ enum ProjectActions {
 
         func launchSteam() {
             let candidates = [
+                "/Applications/Steam.app",
                 "/Applications/Steam Millennium.app",
-                NSHomeDirectory() + "/Applications/Steam Millennium.app",
-                "/Applications/Steam.app"
+                NSHomeDirectory() + "/Applications/Steam Millennium.app"
             ]
             if let app = candidates.first(where: { FileManager.default.fileExists(atPath: $0) }) {
                 _ = try? run("/usr/bin/open", ["-a", app])
@@ -229,18 +251,47 @@ enum ProjectActions {
             }
         }
 
-        // 2) Aplicar parche/instalación
+        // 2) Aplicar parche/instalación (modo overlap sobre Steam.app, con backup)
         do {
             let out = try run("/bin/bash", [script], cwd: path)
             log += out
-            // 3) Iniciar Steam al acabar
             launchSteam()
             return log
         } catch {
             log += "\nError al parchear: \(error.localizedDescription)"
-            // Intentar iniciar Steam igualmente para no dejarlo cerrado
             launchSteam()
             throw ProjectActionError.commandFailed(log)
         }
+    }
+
+    static func restoreSteamOriginal() throws -> String {
+        let steamApp = "/Applications/Steam.app"
+        let steamBin = steamApp + "/Contents/MacOS/steam_osx"
+        let backupRoot = NSHomeDirectory() + "/Library/Application Support/TheCastleHub/Backups/Steam"
+        let backupBin = backupRoot + "/steam_osx.original"
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: backupBin) else {
+            throw ProjectActionError.commandFailed("No hay backup del Steam original en \(backupBin)")
+        }
+        _ = try? run("/usr/bin/osascript", ["-e", "tell application id \"com.valvesoftware.steam\" to quit"])
+        _ = try? run("/usr/bin/osascript", ["-e", "tell application \"Steam\" to quit"])
+        _ = try? run("/bin/sleep", ["2"])
+        _ = try? run("/usr/bin/pkill", ["-x", "steam_osx"])
+        _ = try? run("/usr/bin/pkill", ["-f", "Steam Helper"])
+        _ = try? run("/bin/sleep", ["1"])
+        if fm.fileExists(atPath: steamBin) { try? fm.removeItem(atPath: steamBin) }
+        try fm.copyItem(atPath: backupBin, toPath: steamBin)
+        _ = try? run("/bin/chmod", ["+x", steamBin])
+        // limpiar symlinks millennium dentro de Steam.app
+        let macosDir = steamApp + "/Contents/MacOS"
+        for name in ["libmillennium.dylib","libmillennium_hhx64.dylib","libmillennium_child_hook.dylib","libmillennium_bootstrap.dylib"] {
+            let p = macosDir + "/" + name
+            if (try? fm.destinationOfSymbolicLink(atPath: p)) != nil || fm.fileExists(atPath: p) {
+                // remove only symlinks or known artifacts
+                if (try? fm.destinationOfSymbolicLink(atPath: p)) != nil { try? fm.removeItem(atPath: p) }
+            }
+        }
+        _ = try? run("/usr/bin/open", ["-a", steamApp])
+        return "Steam original restaurado desde backup y abierto.\nBackup: \(backupBin)"
     }
 }

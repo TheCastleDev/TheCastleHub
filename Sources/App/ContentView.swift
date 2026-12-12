@@ -254,8 +254,9 @@ struct ProjectCard: View {
             Divider()
             Button { showHealth = true } label: { Label("Ver salud / estado", systemImage: "heart.text.square") }
             if project.kind == .steamPatch {
-                Button { model.patchSteam(project) } label: { Label("Parchear Steam", systemImage: "wand.and.stars") }
+                Button { model.patchSteam(project) } label: { Label("Parchear Steam (backup+overlap)", systemImage: "wand.and.stars") }
                     .disabled(project.localPath == nil)
+                Button { model.restoreSteamOriginal(project) } label: { Label("Restaurar Steam original", systemImage: "arrow.uturn.backward") }
             }
             Divider()
             if project.localPath == nil {
