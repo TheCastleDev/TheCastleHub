@@ -1,13 +1,13 @@
 #!/bin/bash
-# Compila TheCastle's GamingHub (SwiftUI + CLI) con Command Line Tools.
+# Compila TheCastleHub (SwiftUI + CLI) con Command Line Tools.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 OUT="$ROOT/build"
-APP="$OUT/TheCastlesGamingHub.app"
-BIN="$APP/Contents/MacOS/TheCastlesGamingHub"
+APP="$OUT/TheCastleHub.app"
+BIN="$APP/Contents/MacOS/TheCastleHub"
 SDK="${SDKROOT:-/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk}"
-CLI="$OUT/thecastlegub"
+CLI="$OUT/thecastlehub"
 
 mkdir -p "$APP/Contents/MacOS" "$OUT"
 rm -f "$BIN" "$CLI"
@@ -30,10 +30,10 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 <plist version="1.0">
 <dict>
   <key>CFBundleDevelopmentRegion</key><string>es</string>
-  <key>CFBundleExecutable</key><string>TheCastlesGamingHub</string>
-  <key>CFBundleIdentifier</key><string>dev.thecastle.gaminghub</string>
-  <key>CFBundleName</key><string>TheCastle's GamingHub</string>
-  <key>CFBundleDisplayName</key><string>TheCastle's GamingHub</string>
+  <key>CFBundleExecutable</key><string>TheCastleHub</string>
+  <key>CFBundleIdentifier</key><string>dev.thecastle.hub</string>
+  <key>CFBundleName</key><string>TheCastleHub</string>
+  <key>CFBundleDisplayName</key><string>TheCastleHub</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>0.1</string>
   <key>CFBundleVersion</key><string>1</string>
@@ -49,6 +49,6 @@ echo "CLI: $CLI"
 
 if [[ "${1:-}" == "--install" ]]; then
   echo "Instalando en /Applications (se puede pedir contraseña)…"
-  /usr/bin/osascript -e "do shell script \"rm -rf '/Applications/TheCastlesGamingHub.app' && ditto '$APP' '/Applications/TheCastlesGamingHub.app' && xattr -cr '/Applications/TheCastlesGamingHub.app' && touch '/Applications/TheCastlesGamingHub.app'\" with administrator privileges"
-  echo "Listo: /Applications/TheCastlesGamingHub.app"
+  /usr/bin/osascript -e "do shell script \"rm -rf '/Applications/TheCastleHub.app' && ditto '$APP' '/Applications/TheCastleHub.app' && xattr -cr '/Applications/TheCastleHub.app' && touch '/Applications/TheCastleHub.app'\" with administrator privileges"
+  echo "Listo: /Applications/TheCastleHub.app"
 fi

@@ -35,14 +35,22 @@ struct ContentView: View {
     private var header: some View {
         HStack(spacing: 14) {
             VStack(alignment: .leading, spacing: 3) {
-                Text("TheCastle’s GamingHub")
+                Text("TheCastleHub")
                     .font(.system(size: 28, weight: .bold, design: .rounded))
                     .foregroundStyle(.white)
-                Text("Software de TheCastleDev (tag gaming) + herramientas gestionadas.")
+                Text("Software de TheCastleDev — categoría \(model.category.rawValue).")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
             Spacer()
+            Picker("", selection: $model.category) {
+                ForEach(ProjectCategory.allCases, id: \.self) { c in
+                    Text(c.rawValue).tag(c)
+                }
+            }
+            .pickerStyle(.segmented)
+            .frame(width: 180)
+
             HStack {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
                 TextField("Buscar", text: $model.search)
@@ -50,7 +58,7 @@ struct ContentView: View {
                     .foregroundStyle(.white)
             }
             .padding(10)
-            .frame(width: 240)
+            .frame(width: 220)
             .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
 
             Button {

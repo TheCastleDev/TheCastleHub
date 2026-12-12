@@ -1,4 +1,6 @@
-# TheCastle's GamingHub
+# TheCastleHub
+
+Categorías: **Gaming** y **Otros**.
 
 Hub nativo de macOS (SwiftUI) para gestionar **mis proyectos de gaming** de TheCastleDev — un “launcher” de proyectos (estilo colección), no un gestor para lanzar juegos.
 
@@ -14,7 +16,7 @@ Hub nativo de macOS (SwiftUI) para gestionar **mis proyectos de gaming** de TheC
 Ejemplos actuales de la colección:
 - **MacProt** — runtime tipo Proton (Wine + parches GE) con NVK/NullMoth para macOS.
 - **TheCastleHUD** — HUD nativo para macOS (FPS/frametime/overlay).
-- **TheCastlesGamingHub** — este hub.
+- **TheCastleHub** — este hub.
 
 Para que un repo aparezca, añádele el topic `gaming` en GitHub (y debe pertenecer a `TheCastleDev`).
 
@@ -27,20 +29,20 @@ Para que un repo aparezca, añádele el topic `gaming` en GitHub (y debe pertene
 
 ## CLI
 
-La CLI se llama **`thecastlegub`**:
+La CLI se llama **`thecastlehub`**:
 
 ```bash
-./build/thecastlegub status
-./build/thecastlegub projects
-./build/thecastlegub refresh
-./build/thecastlegub open MacProt
-./build/thecastlegub clone TheCastleHUD
+./build/thecastlehub status
+./build/thecastlehub projects
+./build/thecastlehub refresh
+./build/thecastlehub open MacProt
+./build/thecastlehub clone TheCastleHUD
 ```
 
 ## Configuración / caché
 
-- Config: `~/Library/Application Support/TheCastlesGamingHub/config.json`
-- Caché de proyectos: `~/Library/Application Support/TheCastlesGamingHub/projects-cache.json`
+- Config: `~/Library/Application Support/TheCastleHub/config.json`
+- Caché de proyectos: `~/Library/Application Support/TheCastleHub/projects-cache.json`
 
 ## Nota
 

@@ -1,7 +1,7 @@
 import SwiftUI
 
 @main
-struct TheCastlesGamingHubApp: App {
+struct TheCastleHubApp: App {
     @StateObject private var model = HubModel()
     var body: some Scene {
         WindowGroup {
