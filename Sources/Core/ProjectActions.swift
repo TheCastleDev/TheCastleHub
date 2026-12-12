@@ -204,6 +204,43 @@ enum ProjectActions {
         guard FileManager.default.fileExists(atPath: script) else {
             throw ProjectActionError.commandFailed("No existe scripts/macos/install_macos.sh en \(path)")
         }
-        return try run("/bin/bash", [script], cwd: path)
+
+        var log = ""
+        // 1) Cerrar Steam (pedido explícito del usuario)
+        _ = try? run("/usr/bin/osascript", ["-e", "tell application id \"com.valvesoftware.steam\" to quit"])
+        _ = try? run("/usr/bin/osascript", ["-e", "tell application \"Steam\" to quit"])
+        _ = try? run("/bin/sleep", ["2"])
+        _ = try? run("/usr/bin/pkill", ["-x", "steam_osx"])
+        _ = try? run("/usr/bin/pkill", ["-f", "Steam Helper"])
+        _ = try? run("/bin/sleep", ["1"])
+        log += "Steam cerrado (solicitado).\n"
+
+        func launchSteam() {
+            let candidates = [
+                "/Applications/Steam Millennium.app",
+                NSHomeDirectory() + "/Applications/Steam Millennium.app",
+                "/Applications/Steam.app"
+            ]
+            if let app = candidates.first(where: { FileManager.default.fileExists(atPath: $0) }) {
+                _ = try? run("/usr/bin/open", ["-a", app])
+                log += "\nSteam iniciado: \(app)"
+            } else {
+                log += "\nNo se encontró app de Steam para iniciar."
+            }
+        }
+
+        // 2) Aplicar parche/instalación
+        do {
+            let out = try run("/bin/bash", [script], cwd: path)
+            log += out
+            // 3) Iniciar Steam al acabar
+            launchSteam()
+            return log
+        } catch {
+            log += "\nError al parchear: \(error.localizedDescription)"
+            // Intentar iniciar Steam igualmente para no dejarlo cerrado
+            launchSteam()
+            throw ProjectActionError.commandFailed(log)
+        }
     }
 }

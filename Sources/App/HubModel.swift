@@ -241,9 +241,9 @@ final class HubModel: ObservableObject {
         guard !workingIDs.contains(project.id) else { return }
         let confirm = NSAlert()
         confirm.messageText = "Parchear Steam con Millennial"
-        confirm.informativeText = "Esto ejecutará scripts/macos/install_macos.sh del repo clonado. Puede modificar la instalación de Steam. Cierra Steam antes de continuar.\n\n¿Continuar?"
+        confirm.informativeText = "Esto cerrará Steam, ejecutará scripts/macos/install_macos.sh y volverá a abrir Steam al terminar. Puede modificar la instalación de Steam.\n\n¿Continuar?"
         confirm.alertStyle = .warning
-        confirm.addButton(withTitle: "Parchear")
+        confirm.addButton(withTitle: "Cerrar, parchear e iniciar")
         confirm.addButton(withTitle: "Cancelar")
         guard confirm.runModal() == .alertFirstButtonReturn else { return }
 
