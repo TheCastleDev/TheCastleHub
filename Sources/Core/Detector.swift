@@ -43,7 +43,6 @@ enum Detector {
     static func extraProjects() -> [HubProject] {
         // Millennial: gestionado como parche/fuente (no es repo gaming de TheCastleDev).
         let managed = NSHomeDirectory() + "/MacProt/Sources/Millennium"
-        let blenderManaged = NSHomeDirectory() + "/Documents/Programacion/Generic/Blender-NVMTL"
         return [
             HubProject(
                 name: "Millennial",
@@ -61,23 +60,6 @@ enum Detector {
                 cloneURL: "https://github.com/shdwmtr/millennium.git",
                 managedInstallPath: managed,
                 category: .gaming
-            ),
-            HubProject(
-                name: "Blender-NVMTL",
-                fullName: "TheCastleDev/Blender-NVMTL",
-                description: "Patcher de Blender para GPUs NVIDIA con NVMTL (Hackintosh/macOS).",
-                htmlURL: "https://github.com/TheCastleDev/Blender-NVMTL",
-                homepage: nil,
-                language: "Swift",
-                topics: ["blender", "nvmtl", "macos", "patch"],
-                updatedAt: nil,
-                isPrivate: false,
-                stargazersCount: 0,
-                localPath: nil,
-                kind: .normal,
-                cloneURL: "https://github.com/TheCastleDev/Blender-NVMTL.git",
-                managedInstallPath: blenderManaged,
-                category: .other
             )
         ]
     }

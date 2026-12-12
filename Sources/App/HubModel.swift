@@ -237,6 +237,37 @@ final class HubModel: ObservableObject {
         status = "Comando git clone copiado para \(project.name)."
     }
 
+    func patchSteam(_ project: HubProject) {
+        guard !workingIDs.contains(project.id) else { return }
+        let confirm = NSAlert()
+        confirm.messageText = "Parchear Steam con Millennial"
+        confirm.informativeText = "Esto ejecutará scripts/macos/install_macos.sh del repo clonado. Puede modificar la instalación de Steam. Cierra Steam antes de continuar.\n\n¿Continuar?"
+        confirm.alertStyle = .warning
+        confirm.addButton(withTitle: "Parchear")
+        confirm.addButton(withTitle: "Cancelar")
+        guard confirm.runModal() == .alertFirstButtonReturn else { return }
+
+        workingIDs.insert(project.id)
+        status = "Aplicando parche Millennial a Steam..."
+        lastError = ""
+        Task {
+            let res = await Task.detached(priority: .userInitiated) { () -> Result<String, Error> in
+                do { return .success(try ProjectActions.patchSteam(project)) }
+                catch { return .failure(error) }
+            }.value
+            workingIDs.remove(project.id)
+            switch res {
+            case .success(let out):
+                status = "Parche aplicado. \(out.suffix(200))"
+                refreshLocalState()
+            case .failure(let e):
+                lastError = e.localizedDescription
+                status = "Error al parchear Steam."
+            }
+            refreshLocalState()
+        }
+    }
+
     func revealConfig() {
         NSWorkspace.shared.selectFile(HubSettings.configPath, inFileViewerRootedAtPath: HubSettings.supportDir)
     }
