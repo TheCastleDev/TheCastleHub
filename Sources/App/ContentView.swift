@@ -147,6 +147,21 @@ struct ProjectCard: View {
                 }
                 Spacer(minLength: 12)
                 HStack(spacing: 10) {
+                    if project.kind == .steamPatch, project.localPath != nil, (model.health[project.id]?.ok != true) {
+                        Button {
+                            model.patchSteam(project)
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: "wand.and.stars")
+                                Text("Parchear Steam").fontWeight(.semibold)
+                            }
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                            .background(Color(red: 0.35, green: 0.45, blue: 0.95), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                    }
                     actionButton
                     moreMenu
                 }
@@ -239,13 +254,12 @@ struct ProjectCard: View {
             Divider()
             Button { showHealth = true } label: { Label("Ver salud / estado", systemImage: "heart.text.square") }
             if project.kind == .steamPatch {
-                Button {
-                    model.copyClone(project)
-                } label: { Label("Copiar comando de clone", systemImage: "wrench.and.screwdriver") }
+                Button { model.patchSteam(project) } label: { Label("Parchear Steam", systemImage: "wand.and.stars") }
+                    .disabled(project.localPath == nil)
             }
             Divider()
             if project.localPath == nil {
-                Button { model.install(project) } label: { Label("Instalar", systemImage: "arrow.down.circle") }
+                Button { model.install(project) } label: { Label("Instalar fuente", systemImage: "arrow.down.circle") }
             } else {
                 Button { model.update(project) } label: { Label("Actualizar", systemImage: "arrow.triangle.2.circlepath") }
                 Button(role: .destructive) { model.remove(project) } label: { Label("Quitar", systemImage: "trash") }

@@ -180,7 +180,7 @@ enum ProjectActions {
         let found = signals.filter { fm.fileExists(atPath: $0) }
         if found.isEmpty {
             details.append("Parche aplicado en Steam: NO (por eso no aparece en Steam)")
-            details.append("Acción manual (valida antes): ejecutar scripts/macos/install_macos.sh desde la fuente.")
+            details.append("Acción: pulsa 'Parchear Steam' (instala/actualiza la fuente primero). Cierra Steam antes.")
             ok = false
         } else {
             details.append("Instalación en Steam: detectada")
@@ -194,7 +194,16 @@ enum ProjectActions {
             details.append("install_macos.sh: \(fm.fileExists(atPath: installSh) ? "sí" : "no")")
         }
 
-        details.append("Nota: Millennium es parche/framework para Steam; en macOS necesita port/validación real. Clonar la fuente no lo aplica a Steam.")
+        details.append("Nota: clonar la fuente NO aplica el parche. En macOS puede requerir port/validación real (Intel/Silicon).")
         return ProjectHealth(summary: ok ? "Detectado en Steam" : "No aplicado a Steam", ok: ok, details: details)
+    }
+
+    static func patchSteam(_ project: HubProject) throws -> String {
+        guard let path = project.localPath else { throw ProjectActionError.noLocalPath }
+        let script = (path as NSString).appendingPathComponent("scripts/macos/install_macos.sh")
+        guard FileManager.default.fileExists(atPath: script) else {
+            throw ProjectActionError.commandFailed("No existe scripts/macos/install_macos.sh en \(path)")
+        }
+        return try run("/bin/bash", [script], cwd: path)
     }
 }
