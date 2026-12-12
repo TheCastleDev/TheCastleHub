@@ -189,7 +189,7 @@ struct ContentView: View {
                     HStack {
                         Text(p.name).font(.title2.bold()).foregroundStyle(.white)
                         if p.isPrivate { badge("Privado", color: .orange) }
-                        badge(p.localPath == nil ? "GitHub" : "Local", color: p.localPath == nil ? .blue : .green)
+                        if p.localPath != nil { badge("Instalado", color: .white.opacity(0.14), text: .secondary) }
                     }
                     Text(p.displayDescription).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     HStack(spacing: 8) {
@@ -199,21 +199,9 @@ struct ContentView: View {
                     }
                 }
                 Spacer()
-                VStack(alignment: .trailing, spacing: 8) {
-                    Button { model.togglePin(p) } label: {
-                        Label(model.isPinned(p) ? "Fijado" : "Fijar", systemImage: model.isPinned(p) ? "pin.fill" : "pin")
-                    }
-                    .buttonStyle(.bordered)
-
-                    Button { model.openGitHub(p) } label: { Label("GitHub", systemImage: "arrow.up.right.square") }
-                        .buttonStyle(.borderedProminent)
-
-                    if p.localPath != nil {
-                        Button { model.openLocal(p) } label: { Label("Abrir carpeta", systemImage: "folder") }
-                        Button { model.openTerminal(p) } label: { Label("Terminal", systemImage: "terminal") }
-                    } else {
-                        Button { model.copyClone(p) } label: { Label("Copiar git clone", systemImage: "doc.on.doc") }
-                    }
+                HStack(spacing: 10) {
+                    actionButton(for: p)
+                    moreMenu(for: p)
                 }
             }
 
@@ -222,13 +210,79 @@ struct ContentView: View {
                 meta("Repo", p.fullName)
                 meta("Lenguaje", p.language.isEmpty ? "—" : p.language)
                 meta("Actualizado", p.shortUpdated)
-                meta("Local", p.localPath ?? "No clonado")
+                meta("Local", p.localPath ?? "No instalado")
             }
             .font(.caption)
         }
         .padding(18)
         .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).stroke(.white.opacity(0.08)))
+    }
+
+    private func actionButton(for p: HubProject) -> some View {
+        let state = model.installState(for: p)
+        return Button {
+            model.primaryAction(for: p)
+        } label: {
+            HStack(spacing: 8) {
+                if case .working = state {
+                    ProgressView().controlSize(.small).tint(.white)
+                } else {
+                    Image(systemName: state.systemImage)
+                }
+                Text(state.title).fontWeight(.semibold)
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .frame(minWidth: 140)
+            .background(actionColor(for: state), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .disabled(isWorking(state))
+    }
+
+    private func moreMenu(for p: HubProject) -> some View {
+        Menu {
+            Button { model.openGitHub(p) } label: { Label("Ver en GitHub", systemImage: "arrow.up.right.square") }
+            Button { model.copyClone(p) } label: { Label("Copiar git clone", systemImage: "doc.on.doc") }
+            Divider()
+            if p.localPath != nil {
+                Button { model.openLocal(p) } label: { Label("Abrir carpeta", systemImage: "folder") }
+                Button { model.openTerminal(p) } label: { Label("Abrir en Terminal", systemImage: "terminal") }
+                Divider()
+                Button { model.update(p) } label: { Label("Actualizar", systemImage: "arrow.triangle.2.circlepath") }
+                Button(role: .destructive) { model.remove(p) } label: { Label("Quitar", systemImage: "trash") }
+            } else {
+                Button { model.install(p) } label: { Label("Instalar", systemImage: "arrow.down.circle") }
+            }
+            Divider()
+            Button { model.togglePin(p) } label: { Label(model.isPinned(p) ? "Desfijar" : "Fijar", systemImage: model.isPinned(p) ? "pin.slash" : "pin") }
+        } label: {
+            Image(systemName: "ellipsis.circle.fill")
+                .font(.system(size: 24))
+                .symbolRenderingMode(.hierarchical)
+                .foregroundStyle(.white.opacity(0.85))
+                .frame(width: 38, height: 38)
+                .background(.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+    }
+
+    private func actionColor(for state: ProjectInstallState) -> Color {
+        switch state {
+        case .notInstalled: return Color(red: 0.20, green: 0.68, blue: 0.42)      // verde
+        case .updateAvailable: return Color(red: 0.95, green: 0.62, blue: 0.18)    // naranja
+        case .installed: return Color(red: 0.86, green: 0.30, blue: 0.32)         // rojo (quitar)
+        case .working: return Color.white.opacity(0.18)
+        }
+    }
+
+    private func isWorking(_ state: ProjectInstallState) -> Bool {
+        if case .working = state { return true }
+        return false
     }
 
     private func meta(_ k: String, _ v: String) -> some View {
