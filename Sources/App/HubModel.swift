@@ -10,7 +10,7 @@ enum ProjectInstallState {
     var title: String {
         switch self {
         case .notInstalled: return "Instalar"
-        case .installed: return "Instalado"
+        case .installed: return "Quitar"
         case .updateAvailable: return "Actualizar"
         case .working(let t): return t
         }
@@ -19,7 +19,7 @@ enum ProjectInstallState {
     var systemImage: String {
         switch self {
         case .notInstalled: return "arrow.down.circle.fill"
-        case .installed: return "checkmark.circle.fill"
+        case .installed: return "trash.circle.fill"
         case .updateAvailable: return "arrow.triangle.2.circlepath.circle.fill"
         case .working: return "hourglass.circle.fill"
         }
