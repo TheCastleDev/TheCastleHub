@@ -4,7 +4,11 @@ enum Detector {
     static func resolveLocalPaths(for projects: [HubProject], roots: [String]) -> [HubProject] {
         projects.map { p in
             var copy = p
-            copy.localPath = GitHubProjects.resolveLocalPath(for: p, roots: roots)
+            if let managed = p.managedInstallPath, !managed.isEmpty, FileManager.default.fileExists(atPath: managed) {
+                copy.localPath = managed
+            } else {
+                copy.localPath = GitHubProjects.resolveLocalPath(for: p, roots: roots)
+            }
             return copy
         }
     }
@@ -25,13 +29,48 @@ enum Detector {
             switch name {
             case "MacProt": desc = "Runtime tipo Proton (Wine+GE) con NVK/NullMoth para macOS."
             case "TheCastleHUD": desc = "HUD nativo para macOS (FPS/frametime/overlay)."
-            case "TheCastlesGamingHub": desc = "Hub de proyectos gaming de TheCastleDev."
-            default: desc = "Proyecto gaming de TheCastleDev."
+            case "TheCastlesGamingHub": desc = "Hub de proyectos de TheCastleDev."
+            default: desc = "Proyecto de TheCastleDev."
             }
             out.append(HubProject(name: name, fullName: "TheCastleDev/\(name)", description: desc,
                                   htmlURL: "https://github.com/TheCastleDev/\(name)", homepage: nil,
-                                  language: name == "TheCastleHUD" ? "Swift" : "Swift", topics: ["gaming","macos"],
+                                  language: "Swift", topics: ["gaming", "macos"],
                                   updatedAt: nil, isPrivate: false, stargazersCount: 0, localPath: local))
+        }
+        return out
+    }
+
+    static func extraProjects() -> [HubProject] {
+        // Millennial: gestionado como parche/fuente (no es repo gaming de TheCastleDev).
+        let managed = NSHomeDirectory() + "/MacProt/Sources/Millennium"
+        return [
+            HubProject(
+                name: "Millennial",
+                fullName: "SteamHomebrew/Millennium",
+                description: "Patcher/plugin framework para el cliente Steam. Se gestiona aquí como parche (instalar/actualizar/quitar) y checkeo de salud; requiere port/validación macOS.",
+                htmlURL: "https://github.com/shdwmtr/millennium",
+                homepage: "https://steambrew.app",
+                language: "C++",
+                topics: ["steam", "patch", "macos", "plugins"],
+                updatedAt: nil,
+                isPrivate: false,
+                stargazersCount: 0,
+                localPath: nil,
+                kind: .steamPatch,
+                cloneURL: "https://github.com/shdwmtr/millennium.git",
+                managedInstallPath: managed
+            )
+        ]
+    }
+
+    static func merge(primary: [HubProject], extra: [HubProject]) -> [HubProject] {
+        var seen = Set<String>()
+        var out: [HubProject] = []
+        for p in primary + extra {
+            let key = p.id.lowercased()
+            if seen.contains(key) { continue }
+            seen.insert(key)
+            out.append(p)
         }
         return out
     }

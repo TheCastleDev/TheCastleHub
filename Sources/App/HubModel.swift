@@ -32,53 +32,31 @@ final class HubModel: ObservableObject {
     @Published var projects: [HubProject] = []
     @Published var selectedProjectID: String = ""
     @Published var search: String = ""
-    @Published var filter: ProjectFilter = .all
     @Published var status: String = ""
     @Published var loading: Bool = false
     @Published var lastError: String = ""
     @Published var workingIDs: Set<String> = []
     @Published var updateAvailable: Set<String> = []
-
-    enum ProjectFilter: String, CaseIterable, Identifiable {
-        case all = "Todos"
-        case local = "Instalados"
-        case remote = "No instalados"
-        case pinned = "Fijados"
-        var id: String { rawValue }
-    }
+    @Published var health: [String: ProjectHealth] = [:]
 
     init() {
         let cached = GitHubProjects.loadCache()
         let base = cached.isEmpty ? Detector.knownLocalProjects(roots: settings.localRoots) : cached
-        projects = Detector.resolveLocalPaths(for: base, roots: settings.localRoots)
+        projects = Detector.resolveLocalPaths(for: Detector.merge(primary: base, extra: Detector.extraProjects()), roots: settings.localRoots)
         selectedProjectID = projects.first?.id ?? ""
-        status = cached.isEmpty ? "Mostrando proyectos conocidos. Refrescando GitHub (tag gaming)..." : "Cargado desde caché (\(projects.count))."
+        status = cached.isEmpty ? "Cargando proyectos (tag gaming)..." : "Cargado desde caché (\(projects.count))."
+        recomputeHealth()
         Task { await refresh() }
     }
 
     var filteredProjects: [HubProject] {
-        var list = projects
-        switch filter {
-        case .all: break
-        case .local: list = list.filter { $0.localPath != nil }
-        case .remote: list = list.filter { $0.localPath == nil }
-        case .pinned: list = list.filter { settings.pinned.contains($0.id) }
-        }
         let q = search.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if !q.isEmpty {
-            list = list.filter {
-                $0.name.lowercased().contains(q) ||
-                $0.description.lowercased().contains(q) ||
-                $0.topics.joined(separator: " ").lowercased().contains(q)
-            }
+        guard !q.isEmpty else { return projects }
+        return projects.filter {
+            $0.name.lowercased().contains(q) ||
+            $0.description.lowercased().contains(q) ||
+            $0.topics.joined(separator: " ").lowercased().contains(q)
         }
-        return list
-    }
-
-    var featured: [HubProject] {
-        let pinned = projects.filter { settings.pinned.contains($0.id) }
-        if !pinned.isEmpty { return Array(pinned.prefix(4)) }
-        return Array(projects.prefix(4))
     }
 
     var selectedProject: HubProject? { projects.first { $0.id == selectedProjectID } }
@@ -89,34 +67,44 @@ final class HubModel: ObservableObject {
         defer { loading = false }
         do {
             let fetched = try await GitHubProjects.fetchGamingProjects(user: "TheCastleDev")
-            var merged = Detector.resolveLocalPaths(for: fetched, roots: settings.localRoots)
+            var merged = fetched
             if merged.isEmpty {
-                merged = Detector.resolveLocalPaths(for: Detector.knownLocalProjects(roots: settings.localRoots), roots: settings.localRoots)
-                status = "No hay repos con topic 'gaming' en TheCastleDev. Mostrando proyectos conocidos."
+                merged = Detector.knownLocalProjects(roots: settings.localRoots)
+                status = "No hay repos con topic 'gaming'. Mostrando conocidos."
             } else {
-                status = "Sincronizado: \(merged.count) proyectos (tag gaming)."
+                status = "Sincronizado: \(merged.count) proyectos (tag gaming) + extras."
             }
-            projects = merged
-            GitHubProjects.saveCache(merged)
+            let all = Detector.resolveLocalPaths(for: Detector.merge(primary: merged, extra: Detector.extraProjects()), roots: settings.localRoots)
+            projects = all
+            GitHubProjects.saveCache(merged) // solo GitHub; extras son locales
             settings.lastRefresh = Date()
             persist()
             if selectedProjectID.isEmpty || !projects.contains(where: { $0.id == selectedProjectID }) {
                 selectedProjectID = projects.first?.id ?? ""
             }
             await refreshUpdateStates()
+            recomputeHealth()
         } catch {
             lastError = error.localizedDescription
             let cached = GitHubProjects.loadCache()
             let base = cached.isEmpty ? Detector.knownLocalProjects(roots: settings.localRoots) : cached
-            projects = Detector.resolveLocalPaths(for: base, roots: settings.localRoots)
+            projects = Detector.resolveLocalPaths(for: Detector.merge(primary: base, extra: Detector.extraProjects()), roots: settings.localRoots)
             status = "Sin conexión/API GitHub. Mostrando caché/local."
             if selectedProjectID.isEmpty { selectedProjectID = projects.first?.id ?? "" }
             await refreshUpdateStates()
+            recomputeHealth()
         }
     }
 
     func refreshLocalState() {
         projects = Detector.resolveLocalPaths(for: projects, roots: settings.localRoots)
+        recomputeHealth()
+    }
+
+    func recomputeHealth() {
+        var h: [String: ProjectHealth] = [:]
+        for p in projects { h[p.id] = ProjectActions.health(for: p) }
+        health = h
     }
 
     func refreshUpdateStates() async {
@@ -125,7 +113,6 @@ final class HubModel: ObservableObject {
             var ids = Set<String>()
             for p in snapshot {
                 guard p.localPath != nil else { continue }
-                // fetch rápido para detectar behind; si no hay red, ignoramos
                 if let path = p.localPath {
                     let fetch = Process()
                     fetch.executableURL = URL(fileURLWithPath: "/usr/bin/env")
@@ -194,7 +181,7 @@ final class HubModel: ObservableObject {
             switch res {
             case .success(let out):
                 updateAvailable.remove(project.id)
-                status = "\(project.name) actualizado. \(out.trimmingCharacters(in: .whitespacesAndNewlines))"
+                status = out.isEmpty ? "\(project.name) actualizado." : "\(project.name): \(out)"
                 refreshLocalState()
                 await refreshUpdateStates()
             case .failure(let e):
@@ -208,7 +195,7 @@ final class HubModel: ObservableObject {
         guard !workingIDs.contains(project.id) else { return }
         let confirm = NSAlert()
         confirm.messageText = "Quitar \(project.name)"
-        confirm.informativeText = "Se moverá a la papelera la copia local:\n\(project.localPath ?? "-")\n\nNo se borra el repo de GitHub."
+        confirm.informativeText = "Se moverá a la papelera la copia local:\n\(project.localPath ?? "-")\n\nNo se borra el repo remoto."
         confirm.alertStyle = .warning
         confirm.addButton(withTitle: "Quitar")
         confirm.addButton(withTitle: "Cancelar")
@@ -238,14 +225,6 @@ final class HubModel: ObservableObject {
     func persist() {
         do { try settings.save() } catch { lastError = "No se pudo guardar config: \(error.localizedDescription)" }
     }
-
-    func togglePin(_ project: HubProject) {
-        if let i = settings.pinned.firstIndex(of: project.id) { settings.pinned.remove(at: i) }
-        else { settings.pinned.append(project.id) }
-        persist()
-    }
-
-    func isPinned(_ project: HubProject) -> Bool { settings.pinned.contains(project.id) }
 
     func openGitHub(_ project: HubProject) { ProjectActions.openURL(project.htmlURL) }
     func openLocal(_ project: HubProject) { if let p = project.localPath { ProjectActions.openPath(p) } }

@@ -17,6 +17,12 @@ enum ProjectActionError: LocalizedError {
     }
 }
 
+struct ProjectHealth: Hashable {
+    var summary: String
+    var ok: Bool
+    var details: [String] = []
+}
+
 enum ProjectActions {
     static func openURL(_ string: String) {
         guard let url = URL(string: string) else { return }
@@ -32,14 +38,10 @@ enum ProjectActions {
                      "tell application \"Terminal\" to activate"
         var err: NSDictionary?
         NSAppleScript(source: script)?.executeAndReturnError(&err)
-        if err != nil {
-            openPath(path)
-        }
+        if err != nil { openPath(path) }
     }
 
-    static func gitCloneURL(for project: HubProject) -> String {
-        "https://github.com/\(project.fullName).git"
-    }
+    static func gitCloneURL(for project: HubProject) -> String { project.effectiveCloneURL }
 
     static func shellQuote(_ s: String) -> String {
         "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
@@ -55,7 +57,8 @@ enum ProjectActions {
     }
 
     static func installPath(for project: HubProject, settings: HubSettings) -> String {
-        (defaultInstallRoot(settings: settings) as NSString).appendingPathComponent(project.name)
+        if let p = project.managedInstallPath, !p.isEmpty { return p }
+        return (defaultInstallRoot(settings: settings) as NSString).appendingPathComponent(project.name)
     }
 
     @discardableResult
@@ -72,17 +75,18 @@ enum ProjectActions {
         p.waitUntilExit()
         let outData = out.fileHandleForReading.readDataToEndOfFile()
         let errData = err.fileHandleForReading.readDataToEndOfFile()
-        let text = (String(data: outData, encoding: .utf8) ?? "") + (String(data: errData, encoding: .utf8) ?? "")
+        let text = ((String(data: outData, encoding: .utf8) ?? "") + (String(data: errData, encoding: .utf8) ?? ""))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         if p.terminationStatus != 0 {
-            throw ProjectActionError.commandFailed(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Comando falló (\(p.terminationStatus))" : text.trimmingCharacters(in: .whitespacesAndNewlines))
+            throw ProjectActionError.commandFailed(text.isEmpty ? "Comando falló (\(p.terminationStatus))" : text)
         }
         return text
     }
 
     static func install(_ project: HubProject, settings: HubSettings) throws -> String {
-        let root = defaultInstallRoot(settings: settings)
-        try FileManager.default.createDirectory(atPath: root, withIntermediateDirectories: true)
         let dest = installPath(for: project, settings: settings)
+        let root = (dest as NSString).deletingLastPathComponent
+        try FileManager.default.createDirectory(atPath: root, withIntermediateDirectories: true)
         if FileManager.default.fileExists(atPath: dest) {
             throw ProjectActionError.alreadyInstalled
         }
@@ -94,8 +98,7 @@ enum ProjectActions {
         guard FileManager.default.fileExists(atPath: (path as NSString).appendingPathComponent(".git")) else {
             throw ProjectActionError.notAGitRepo(path)
         }
-        // fetch + pull --ff-only; si falla, devolvemos error visible.
-        _ = try run("/usr/bin/env", ["git", "fetch", "--all", "--prune"], cwd: path)
+        _ = try? run("/usr/bin/env", ["git", "fetch", "--all", "--prune"], cwd: path)
         return try run("/usr/bin/env", ["git", "pull", "--ff-only"], cwd: path)
     }
 
@@ -103,17 +106,15 @@ enum ProjectActions {
         guard let path = project.localPath else { throw ProjectActionError.noLocalPath }
         let fm = FileManager.default
         let resolved = URL(fileURLWithPath: path).standardizedFileURL.path
-        // seguridad: solo borrar dentro de raíces conocidas
         let allowed = settings.localRoots.map { URL(fileURLWithPath: $0).standardizedFileURL.path }
-        guard allowed.contains(where: { resolved == $0 || resolved.hasPrefix($0 + "/") }) else {
-            throw ProjectActionError.commandFailed("Por seguridad solo se quitan proyectos dentro de: \(allowed.joined(separator: ", "))")
+            + [HubSettings.supportDir, (NSHomeDirectory() + "/MacProt/Sources")]
+        guard allowed.contains(where: { resolved == URL(fileURLWithPath: $0).standardizedFileURL.path || resolved.hasPrefix(URL(fileURLWithPath: $0).standardizedFileURL.path + "/") }) else {
+            throw ProjectActionError.commandFailed("Por seguridad no se quita fuera de raíces permitidas: \(resolved)")
         }
-        // preferir mover a papelera
         var resulting: NSURL?
         do {
             try fm.trashItem(at: URL(fileURLWithPath: resolved), resultingItemURL: &resulting)
         } catch {
-            // fallback duro solo si es git repo
             guard fm.fileExists(atPath: (resolved as NSString).appendingPathComponent(".git")) else {
                 throw ProjectActionError.notAGitRepo(resolved)
             }
@@ -133,9 +134,65 @@ enum ProjectActions {
         p.standardError = Pipe()
         do { try p.run(); p.waitUntilExit() } catch { return nil }
         let s = String(data: out.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-        // "## main...origin/main [behind 2]" o [ahead 1, behind 1]
         if s.contains("behind ") { return true }
-        if s.contains("ahead ") || s.contains("...") { return false }
         return false
+    }
+
+    static func health(for project: HubProject) -> ProjectHealth {
+        switch project.kind {
+        case .steamPatch:
+            return millennialHealth(project)
+        case .normal:
+            guard let path = project.localPath else {
+                return ProjectHealth(summary: "No instalado", ok: false, details: ["No hay copia local."])
+            }
+            var details: [String] = ["Ruta: \(path)"]
+            let git = FileManager.default.fileExists(atPath: (path as NSString).appendingPathComponent(".git"))
+            details.append(git ? "Git: OK" : "Git: no es repo")
+            return ProjectHealth(summary: git ? "Local OK" : "Local sin Git", ok: git, details: details)
+        }
+    }
+
+    private static func millennialHealth(_ project: HubProject) -> ProjectHealth {
+        let fm = FileManager.default
+        let home = NSHomeDirectory()
+        let steam = home + "/Library/Application Support/Steam"
+        let steamApp = "/Applications/Steam.app"
+        let millennium = home + "/Library/Application Support/Millennium"
+        var details: [String] = []
+        var ok = true
+
+        let steamExists = fm.fileExists(atPath: steamApp) || fm.fileExists(atPath: steam)
+        details.append("Steam: \(steamExists ? "detectado" : "no detectado")")
+        if !steamExists { ok = false }
+
+        let patchPath = project.localPath
+        details.append("Patch fuente: \(patchPath ?? "no instalado")")
+        if patchPath == nil { ok = false }
+
+        // señales típicas de instalación de Millennium/macOS
+        let signals = [
+            steam + "/millennium",
+            millennium,
+            steam + "/Steam.AppBundle/Steam/Contents/MacOS/millennium",
+        ]
+        let found = signals.filter { fm.fileExists(atPath: $0) }
+        if found.isEmpty {
+            details.append("Instalación en Steam: no detectada (requiere aplicar/parchear Millennium en macOS)")
+            ok = false
+        } else {
+            details.append("Instalación en Steam: detectada")
+            details.append(contentsOf: found.map { "· \($0)" })
+        }
+
+        if let patchPath {
+            let buildSh = (patchPath as NSString).appendingPathComponent("scripts/macos/build_macos.sh")
+            let installSh = (patchPath as NSString).appendingPathComponent("scripts/macos/install_macos.sh")
+            details.append("build_macos.sh: \(fm.fileExists(atPath: buildSh) ? "sí" : "no")")
+            details.append("install_macos.sh: \(fm.fileExists(atPath: installSh) ? "sí" : "no")")
+        }
+
+        details.append("Nota: Millennium macOS aún necesita port/validación real en Steam Intel/Silicon.")
+        return ProjectHealth(summary: ok ? "Detectado (revisar)" : "No aplicado / incompleto", ok: ok, details: details)
     }
 }

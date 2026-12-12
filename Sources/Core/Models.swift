@@ -1,7 +1,12 @@
 import Foundation
 
+enum ProjectKind: String, Codable, Hashable {
+    case normal
+    case steamPatch
+}
+
 struct HubProject: Codable, Identifiable, Hashable {
-    var id: String { fullName }
+    var id: String { fullName.isEmpty ? name : fullName }
     let name: String
     let fullName: String
     let description: String
@@ -14,10 +19,14 @@ struct HubProject: Codable, Identifiable, Hashable {
     let stargazersCount: Int
 
     var localPath: String? = nil
+    var kind: ProjectKind = .normal
+    /// Para proyectos gestionados fuera del flujo GitHub (ej. Millennial)
+    var cloneURL: String? = nil
+    var managedInstallPath: String? = nil
 
     var displayDescription: String {
         let d = description.trimmingCharacters(in: .whitespacesAndNewlines)
-        return d.isEmpty ? "Proyecto gaming de TheCastleDev" : d
+        return d.isEmpty ? "Proyecto de TheCastleDev" : d
     }
 
     var shortUpdated: String {
@@ -28,13 +37,9 @@ struct HubProject: Codable, Identifiable, Hashable {
         return f.localizedString(for: updatedAt, relativeTo: Date())
     }
 
-    var primaryTopic: String {
-        let preferred = ["macos", "wine", "proton", "hud", "launcher", "swift", "game"]
-        return topics.first(where: { preferred.contains($0) }) ?? topics.first(where: { $0 != "gaming" }) ?? "gaming"
-    }
-
     var symbol: String {
         let n = name.lowercased()
+        if n.contains("millennium") { return "drop.triangle.fill" }
         if n.contains("hud") { return "gauge.with.dots.needle.67percent" }
         if n.contains("macprot") || n.contains("proton") || n.contains("wine") { return "shippingbox.fill" }
         if n.contains("hub") || n.contains("launcher") { return "square.grid.2x2.fill" }
@@ -45,10 +50,16 @@ struct HubProject: Codable, Identifiable, Hashable {
 
     var accentKey: String {
         let n = name.lowercased()
+        if n.contains("millennium") { return "millennium" }
         if n.contains("hud") { return "hud" }
         if n.contains("macprot") { return "macprot" }
         if n.contains("hub") { return "hub" }
         return "default"
+    }
+
+    var effectiveCloneURL: String {
+        if let cloneURL, !cloneURL.isEmpty { return cloneURL }
+        return "https://github.com/\(fullName).git"
     }
 }
 

@@ -6,223 +6,200 @@ struct ContentView: View {
     var body: some View {
         ZStack {
             background
-            NavigationSplitView {
-                sidebar
-                    .navigationSplitViewColumnWidth(min: 240, ideal: 260, max: 320)
-            } detail: {
-                detail
+            VStack(spacing: 0) {
+                header
+                ScrollView {
+                    LazyVStack(spacing: 14) {
+                        ForEach(model.filteredProjects) { p in
+                            ProjectCard(project: p)
+                                .environmentObject(model)
+                        }
+                    }
+                    .padding(20)
+                    .padding(.bottom, 20)
+                }
             }
         }
         .preferredColorScheme(.dark)
-        .tint(.white)
     }
 
     private var background: some View {
         ZStack {
-            LinearGradient(colors: [Color(red: 0.07, green: 0.10, blue: 0.18),
-                                    Color(red: 0.10, green: 0.14, blue: 0.24),
-                                    Color.black.opacity(0.92)], startPoint: .topLeading, endPoint: .bottomTrailing)
-            RadialGradient(colors: [Color.blue.opacity(0.25), .clear], center: .topTrailing, startRadius: 20, endRadius: 700)
-            RadialGradient(colors: [Color.purple.opacity(0.18), .clear], center: .bottomLeading, startRadius: 20, endRadius: 700)
+            LinearGradient(colors: [Color(red: 0.06, green: 0.08, blue: 0.13),
+                                    Color(red: 0.10, green: 0.11, blue: 0.16),
+                                    Color.black.opacity(0.96)], startPoint: .topLeading, endPoint: .bottomTrailing)
+            RadialGradient(colors: [Color.blue.opacity(0.16), .clear], center: .topTrailing, startRadius: 20, endRadius: 700)
         }.ignoresSafeArea()
-    }
-
-    private var sidebar: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 10) {
-                Image(systemName: "gamecontroller.fill")
-                    .font(.system(size: 20, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .frame(width: 36, height: 36)
-                    .background(.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("TheCastle’s").font(.caption).foregroundStyle(.secondary)
-                    Text("GamingHub").font(.headline).foregroundStyle(.white)
-                }
-            }
-            .padding(.top, 18)
-            .padding(.horizontal, 14)
-
-            VStack(alignment: .leading, spacing: 6) {
-                sidebarItem("Todos", icon: "square.grid.2x2", filter: .all)
-                sidebarItem("Fijados", icon: "pin.fill", filter: .pinned)
-                sidebarItem("Locales", icon: "externaldrive.fill", filter: .local)
-                sidebarItem("Solo GitHub", icon: "cloud.fill", filter: .remote)
-            }
-            .padding(.horizontal, 8)
-
-            Divider().overlay(.white.opacity(0.08)).padding(.horizontal, 12)
-
-            Text("PROYECTOS").font(.caption2.weight(.semibold)).foregroundStyle(.secondary).padding(.horizontal, 16)
-            List(selection: $model.selectedProjectID) {
-                ForEach(model.filteredProjects) { p in
-                    HStack(spacing: 10) {
-                        Image(systemName: p.symbol)
-                            .frame(width: 18)
-                            .foregroundStyle(accent(for: p))
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(p.name).foregroundStyle(.white).lineLimit(1)
-                            Text(p.localPath == nil ? "GitHub" : "Local")
-                                .font(.caption2).foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        if model.isPinned(p) {
-                            Image(systemName: "pin.fill").font(.caption2).foregroundStyle(.secondary)
-                        }
-                    }
-                    .padding(.vertical, 4)
-                    .tag(p.id)
-                    .listRowBackground(Color.clear)
-                }
-            }
-            .listStyle(.sidebar)
-            .scrollContentBackground(.hidden)
-
-            VStack(alignment: .leading, spacing: 6) {
-                if model.loading { ProgressView().controlSize(.small) }
-                Text(model.status).font(.caption2).foregroundStyle(.secondary).lineLimit(3)
-                if !model.lastError.isEmpty {
-                    Text(model.lastError).font(.caption2).foregroundStyle(.orange).lineLimit(3)
-                }
-            }
-            .padding(14)
-        }
-        .background(Color.black.opacity(0.18))
-    }
-
-    private func sidebarItem(_ title: String, icon: String, filter: HubModel.ProjectFilter) -> some View {
-        Button {
-            model.filter = filter
-        } label: {
-            HStack(spacing: 10) {
-                Image(systemName: icon).frame(width: 18)
-                Text(title)
-                Spacer()
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
-            .foregroundStyle(model.filter == filter ? .white : .secondary)
-            .background(model.filter == filter ? Color.white.opacity(0.12) : Color.clear, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        }
-        .buttonStyle(.plain)
-    }
-
-    private var detail: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                header
-                hero
-                sectionTitle("Colección gaming")
-                projectsGrid
-                if let p = model.selectedProject {
-                    sectionTitle("Detalles")
-                    projectDetail(p)
-                }
-            }
-            .padding(24)
-        }
     }
 
     private var header: some View {
         HStack(spacing: 14) {
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 3) {
                 Text("TheCastle’s GamingHub")
-                    .font(.system(size: 34, weight: .bold, design: .rounded))
+                    .font(.system(size: 28, weight: .bold, design: .rounded))
                     .foregroundStyle(.white)
-                Text("Tus proyectos de gaming de TheCastleDev (tag: gaming) en un solo lugar.")
+                Text("Software de TheCastleDev (tag gaming) + herramientas gestionadas.")
+                    .font(.caption)
                     .foregroundStyle(.secondary)
             }
             Spacer()
             HStack {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                TextField("Buscar proyecto", text: $model.search)
+                TextField("Buscar", text: $model.search)
                     .textFieldStyle(.plain)
+                    .foregroundStyle(.white)
             }
             .padding(10)
-            .frame(width: 280)
-            .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .frame(width: 240)
+            .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
             Button {
                 Task { await model.refresh() }
             } label: {
-                Label("Refrescar", systemImage: "arrow.clockwise")
+                Image(systemName: model.loading ? "arrow.clockwise" : "arrow.clockwise")
+                    .font(.system(size: 14, weight: .semibold))
+                    .frame(width: 34, height: 34)
             }
-            .buttonStyle(.borderedProminent)
+            .buttonStyle(.plain)
+            .foregroundStyle(.white.opacity(0.85))
+            .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .help("Refrescar")
         }
-    }
-
-    private var hero: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 16) {
-                ForEach(model.featured) { p in
-                    Button { model.selectedProjectID = p.id } label: {
-                        HeroCard(project: p, accent: accent(for: p))
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(.vertical, 4)
-        }
-    }
-
-    private var projectsGrid: some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 260), spacing: 16)], spacing: 16) {
-            ForEach(model.filteredProjects) { p in
-                Button { model.selectedProjectID = p.id } label: {
-                    ProjectCard(project: p, accent: accent(for: p), selected: model.selectedProjectID == p.id, pinned: model.isPinned(p))
-                }
-                .buttonStyle(.plain)
-            }
-        }
-    }
-
-    private func projectDetail(_ p: HubProject) -> some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(alignment: .top, spacing: 16) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 18, style: .continuous)
-                        .fill(LinearGradient(colors: [accent(for: p).opacity(0.9), accent(for: p).opacity(0.25)], startPoint: .topLeading, endPoint: .bottomTrailing))
-                    Image(systemName: p.symbol).font(.system(size: 34, weight: .semibold)).foregroundStyle(.white)
-                }
-                .frame(width: 84, height: 84)
-
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Text(p.name).font(.title2.bold()).foregroundStyle(.white)
-                        if p.isPrivate { badge("Privado", color: .orange) }
-                        if p.localPath != nil { badge("Instalado", color: .white.opacity(0.14), text: .secondary) }
-                    }
-                    Text(p.displayDescription).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        .padding(.horizontal, 20)
+        .padding(.top, 18)
+        .padding(.bottom, 10)
+        .overlay(alignment: .bottom) {
+            VStack(spacing: 0) {
+                if !model.status.isEmpty || !model.lastError.isEmpty {
                     HStack(spacing: 8) {
-                        ForEach(p.topics.prefix(6), id: \.self) { t in
-                            badge("#\(t)", color: .white.opacity(0.18), text: .secondary)
+                        if model.loading { ProgressView().controlSize(.mini) }
+                        Text(model.lastError.isEmpty ? model.status : model.lastError)
+                            .font(.caption2)
+                            .foregroundStyle(model.lastError.isEmpty ? Color.secondary : Color.orange)
+                            .lineLimit(1)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 20)
+                    .padding(.bottom, 8)
+                }
+                Divider().overlay(.white.opacity(0.08))
+            }
+        }
+    }
+}
+
+struct ProjectCard: View {
+    @EnvironmentObject var model: HubModel
+    let project: HubProject
+    @State private var showHealth = false
+
+    var body: some View {
+        ZStack {
+            banner
+            HStack(spacing: 16) {
+                icon
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 8) {
+                        Text(project.name)
+                            .font(.system(size: 20, weight: .bold, design: .rounded))
+                            .foregroundStyle(.white)
+                        if project.kind == .steamPatch {
+                            chip("STEAM PATCH", color: Color.purple.opacity(0.35), text: .white.opacity(0.9))
+                        }
+                        if project.localPath != nil {
+                            chip("Instalado", color: .white.opacity(0.10), text: .white.opacity(0.75))
+                        } else {
+                            chip("No instalado", color: .white.opacity(0.08), text: .secondary)
+                        }
+                    }
+                    Text(project.displayDescription)
+                        .font(.callout)
+                        .foregroundStyle(.white.opacity(0.78))
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    HStack(spacing: 10) {
+                        if let h = model.health[project.id] {
+                            Circle()
+                                .fill(h.ok ? Color.green : (project.localPath == nil ? Color.gray : Color.orange))
+                                .frame(width: 7, height: 7)
+                            Text(h.summary)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        if !project.language.isEmpty {
+                            Text("·").foregroundStyle(.secondary)
+                            Text(project.language).font(.caption2).foregroundStyle(.secondary)
+                        }
+                        if let local = project.localPath {
+                            Text("·").foregroundStyle(.secondary)
+                            Text(local).font(.caption2).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
                         }
                     }
                 }
-                Spacer()
+                Spacer(minLength: 12)
                 HStack(spacing: 10) {
-                    actionButton(for: p)
-                    moreMenu(for: p)
+                    actionButton
+                    moreMenu
                 }
             }
-
-            Divider().overlay(.white.opacity(0.08))
-            HStack(spacing: 20) {
-                meta("Repo", p.fullName)
-                meta("Lenguaje", p.language.isEmpty ? "—" : p.language)
-                meta("Actualizado", p.shortUpdated)
-                meta("Local", p.localPath ?? "No instalado")
-            }
-            .font(.caption)
+            .padding(16)
         }
-        .padding(18)
-        .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).stroke(.white.opacity(0.08)))
+        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(.white.opacity(0.08)))
+        .shadow(color: .black.opacity(0.18), radius: 10, y: 6)
+        .alert("Salud · \(project.name)", isPresented: $showHealth) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            let h = model.health[project.id]
+            let lines = (h?.details ?? ["Sin información."]).joined(separator: "\n")
+            Text(lines)
+        }
     }
 
-    private func actionButton(for p: HubProject) -> some View {
-        let state = model.installState(for: p)
+    private var banner: some View {
+        ZStack(alignment: .leading) {
+            LinearGradient(colors: [accent.opacity(0.55), accent.opacity(0.18), Color.white.opacity(0.04)],
+                           startPoint: .topLeading, endPoint: .bottomTrailing)
+            // patrón/banner simple
+            GeometryReader { geo in
+                ZStack {
+                    Circle()
+                        .fill(accent.opacity(0.18))
+                        .frame(width: geo.size.height * 1.4, height: geo.size.height * 1.4)
+                        .offset(x: -geo.size.height * 0.2, y: -geo.size.height * 0.2)
+                    RoundedRectangle(cornerRadius: 30, style: .continuous)
+                        .stroke(.white.opacity(0.05), lineWidth: 1)
+                        .frame(width: 220, height: 220)
+                        .rotationEffect(.degrees(18))
+                        .offset(x: geo.size.width - 220, y: -40)
+                    RoundedRectangle(cornerRadius: 30, style: .continuous)
+                        .stroke(.white.opacity(0.04), lineWidth: 1)
+                        .frame(width: 180, height: 180)
+                        .rotationEffect(.degrees(18))
+                        .offset(x: geo.size.width - 170, y: 10)
+                }
+            }
+            .clipped()
+        }
+    }
+
+    private var icon: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(LinearGradient(colors: [accent.opacity(0.95), accent.opacity(0.35)], startPoint: .topLeading, endPoint: .bottomTrailing))
+            Image(systemName: project.symbol)
+                .font(.system(size: 28, weight: .semibold))
+                .foregroundStyle(.white)
+        }
+        .frame(width: 72, height: 72)
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(.white.opacity(0.12)))
+    }
+
+    private var actionButton: some View {
+        let state = model.installState(for: project)
         return Button {
-            model.primaryAction(for: p)
+            model.primaryAction(for: project)
         } label: {
             HStack(spacing: 8) {
                 if case .working = state {
@@ -235,35 +212,41 @@ struct ContentView: View {
             .foregroundStyle(.white)
             .padding(.horizontal, 16)
             .padding(.vertical, 10)
-            .frame(minWidth: 140)
-            .background(actionColor(for: state), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .frame(minWidth: 132)
+            .background(actionColor(for: state), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
         }
         .buttonStyle(.plain)
         .disabled(isWorking(state))
     }
 
-    private func moreMenu(for p: HubProject) -> some View {
+    private var moreMenu: some View {
         Menu {
-            Button { model.openGitHub(p) } label: { Label("Ver en GitHub", systemImage: "arrow.up.right.square") }
-            Button { model.copyClone(p) } label: { Label("Copiar git clone", systemImage: "doc.on.doc") }
-            Divider()
-            if p.localPath != nil {
-                Button { model.openLocal(p) } label: { Label("Abrir carpeta", systemImage: "folder") }
-                Button { model.openTerminal(p) } label: { Label("Abrir en Terminal", systemImage: "terminal") }
+            Button { model.openGitHub(project) } label: { Label("Ver en GitHub", systemImage: "arrow.up.right.square") }
+            Button { model.copyClone(project) } label: { Label("Copiar git clone", systemImage: "doc.on.doc") }
+            if project.localPath != nil {
                 Divider()
-                Button { model.update(p) } label: { Label("Actualizar", systemImage: "arrow.triangle.2.circlepath") }
-                Button(role: .destructive) { model.remove(p) } label: { Label("Quitar", systemImage: "trash") }
-            } else {
-                Button { model.install(p) } label: { Label("Instalar", systemImage: "arrow.down.circle") }
+                Button { model.openLocal(project) } label: { Label("Abrir carpeta", systemImage: "folder") }
+                Button { model.openTerminal(project) } label: { Label("Abrir en Terminal", systemImage: "terminal") }
             }
             Divider()
-            Button { model.togglePin(p) } label: { Label(model.isPinned(p) ? "Desfijar" : "Fijar", systemImage: model.isPinned(p) ? "pin.slash" : "pin") }
+            Button { showHealth = true } label: { Label("Ver salud / estado", systemImage: "heart.text.square") }
+            if project.kind == .steamPatch {
+                Button {
+                    model.copyClone(project)
+                } label: { Label("Copiar comando de clone", systemImage: "wrench.and.screwdriver") }
+            }
+            Divider()
+            if project.localPath == nil {
+                Button { model.install(project) } label: { Label("Instalar", systemImage: "arrow.down.circle") }
+            } else {
+                Button { model.update(project) } label: { Label("Actualizar", systemImage: "arrow.triangle.2.circlepath") }
+                Button(role: .destructive) { model.remove(project) } label: { Label("Quitar", systemImage: "trash") }
+            }
         } label: {
-            Image(systemName: "ellipsis.circle.fill")
-                .font(.system(size: 24))
-                .symbolRenderingMode(.hierarchical)
-                .foregroundStyle(.white.opacity(0.85))
-                .frame(width: 38, height: 38)
+            Image(systemName: "ellipsis")
+                .font(.system(size: 18, weight: .bold))
+                .foregroundStyle(.white.opacity(0.9))
+                .frame(width: 36, height: 36)
                 .background(.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
         .menuStyle(.borderlessButton)
@@ -271,11 +254,30 @@ struct ContentView: View {
         .fixedSize()
     }
 
+    private func chip(_ text: String, color: Color, text textColor: Color) -> some View {
+        Text(text)
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(textColor)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(color, in: Capsule())
+    }
+
+    private var accent: Color {
+        switch project.accentKey {
+        case "millennium": return Color(red: 0.55, green: 0.35, blue: 0.95)
+        case "hud": return Color(red: 0.98, green: 0.55, blue: 0.20)
+        case "macprot": return Color(red: 0.30, green: 0.72, blue: 0.52)
+        case "hub": return Color(red: 0.42, green: 0.58, blue: 0.98)
+        default: return Color(red: 0.50, green: 0.55, blue: 0.70)
+        }
+    }
+
     private func actionColor(for state: ProjectInstallState) -> Color {
         switch state {
-        case .notInstalled: return Color(red: 0.20, green: 0.68, blue: 0.42)      // verde
-        case .updateAvailable: return Color(red: 0.95, green: 0.62, blue: 0.18)    // naranja
-        case .installed: return Color(red: 0.86, green: 0.30, blue: 0.32)         // rojo (quitar)
+        case .notInstalled: return Color(red: 0.20, green: 0.68, blue: 0.42)
+        case .updateAvailable: return Color(red: 0.95, green: 0.62, blue: 0.18)
+        case .installed: return Color(red: 0.86, green: 0.30, blue: 0.32)
         case .working: return Color.white.opacity(0.18)
         }
     }
@@ -283,98 +285,5 @@ struct ContentView: View {
     private func isWorking(_ state: ProjectInstallState) -> Bool {
         if case .working = state { return true }
         return false
-    }
-
-    private func meta(_ k: String, _ v: String) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(k.uppercased()).font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
-            Text(v).foregroundStyle(.white).lineLimit(2).textSelection(.enabled)
-        }
-    }
-
-    private func badge(_ text: String, color: Color, text textColor: Color = .white) -> some View {
-        Text(text)
-            .font(.caption2.weight(.semibold))
-            .foregroundStyle(textColor)
-            .padding(.horizontal, 8).padding(.vertical, 4)
-            .background(color, in: Capsule())
-    }
-
-    private func sectionTitle(_ t: String) -> some View {
-        Text(t).font(.title3.bold()).foregroundStyle(.white).padding(.top, 4)
-    }
-
-    private func accent(for p: HubProject) -> Color {
-        switch p.accentKey {
-        case "hud": return Color(red: 0.98, green: 0.55, blue: 0.20)
-        case "macprot": return Color(red: 0.30, green: 0.72, blue: 0.52)
-        case "hub": return Color(red: 0.42, green: 0.58, blue: 0.98)
-        default: return Color(red: 0.58, green: 0.46, blue: 0.95)
-        }
-    }
-}
-
-struct HeroCard: View {
-    let project: HubProject
-    let accent: Color
-    var body: some View {
-        ZStack(alignment: .bottomLeading) {
-            RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .fill(LinearGradient(colors: [accent, accent.opacity(0.35), Color.black.opacity(0.35)], startPoint: .topLeading, endPoint: .bottomTrailing))
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    Image(systemName: project.symbol).font(.title2).foregroundStyle(.white)
-                    Spacer()
-                    Text(project.primaryTopic.uppercased()).font(.caption2.weight(.bold)).foregroundStyle(.white.opacity(0.85))
-                        .padding(.horizontal, 8).padding(.vertical, 4).background(.black.opacity(0.18), in: Capsule())
-                }
-                Spacer()
-                Text(project.name).font(.system(size: 28, weight: .bold, design: .rounded)).foregroundStyle(.white)
-                Text(project.displayDescription).font(.callout).foregroundStyle(.white.opacity(0.88)).lineLimit(2)
-            }
-            .padding(20)
-        }
-        .frame(width: 420, height: 220)
-        .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).stroke(.white.opacity(0.12)))
-        .shadow(color: accent.opacity(0.25), radius: 18, y: 8)
-    }
-}
-
-struct ProjectCard: View {
-    let project: HubProject
-    let accent: Color
-    let selected: Bool
-    let pinned: Bool
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            ZStack(alignment: .topTrailing) {
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .fill(LinearGradient(colors: [accent.opacity(0.85), Color.white.opacity(0.06)], startPoint: .topLeading, endPoint: .bottomTrailing))
-                    .frame(height: 120)
-                Image(systemName: project.symbol)
-                    .font(.system(size: 34, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.95))
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                if pinned {
-                    Image(systemName: "pin.fill")
-                        .font(.caption)
-                        .padding(8)
-                        .foregroundStyle(.white)
-                }
-            }
-            VStack(alignment: .leading, spacing: 4) {
-                Text(project.name).font(.headline).foregroundStyle(.white).lineLimit(1)
-                Text(project.displayDescription).font(.caption).foregroundStyle(.secondary).lineLimit(2)
-            }
-            HStack {
-                Text(project.localPath == nil ? "GitHub" : "Local")
-                    .font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
-                Spacer()
-                Text(project.shortUpdated).font(.caption2).foregroundStyle(.secondary)
-            }
-        }
-        .padding(12)
-        .background(.white.opacity(selected ? 0.10 : 0.05), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).stroke(selected ? accent.opacity(0.8) : .white.opacity(0.07), lineWidth: selected ? 1.5 : 1))
     }
 }
