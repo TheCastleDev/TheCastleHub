@@ -25,7 +25,7 @@ enum GitHubProjects {
         guard let url = URL(string: urlStr) else { throw URLError(.badURL) }
         var req = URLRequest(url: url)
         req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-        req.setValue("TheCastlesGamingHub/0.1", forHTTPHeaderField: "User-Agent")
+        req.setValue("TheCastleHub/0.1", forHTTPHeaderField: "User-Agent")
         let (data, resp) = try await URLSession.shared.data(for: req)
         if let http = resp as? HTTPURLResponse, http.statusCode >= 400 {
             let body = String(data: data, encoding: .utf8) ?? ""
@@ -49,7 +49,8 @@ enum GitHubProjects {
                 topics: r.topics ?? [],
                 updatedAt: date,
                 isPrivate: r.private,
-                stargazersCount: r.stargazers_count ?? 0
+                stargazersCount: r.stargazers_count ?? 0,
+                category: .gaming
             )
         }.sorted { ($0.updatedAt ?? .distantPast) > ($1.updatedAt ?? .distantPast) }
     }

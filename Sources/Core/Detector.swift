@@ -15,7 +15,7 @@ enum Detector {
 
     static func knownLocalProjects(roots: [String]) -> [HubProject] {
         // Fallback mínimo: proyectos conocidos de la colección.
-        let names = ["MacProt", "TheCastleHUD", "TheCastlesGamingHub"]
+        let names = ["MacProt", "TheCastleHUD", "TheCastleHub"]
         let fm = FileManager.default
         var out: [HubProject] = []
         for name in names {
@@ -29,7 +29,7 @@ enum Detector {
             switch name {
             case "MacProt": desc = "Runtime tipo Proton (Wine+GE) con NVK/NullMoth para macOS."
             case "TheCastleHUD": desc = "HUD nativo para macOS (FPS/frametime/overlay)."
-            case "TheCastlesGamingHub": desc = "Hub de proyectos de TheCastleDev."
+            case "TheCastleHub": desc = "Hub de proyectos de TheCastleDev."
             default: desc = "Proyecto de TheCastleDev."
             }
             out.append(HubProject(name: name, fullName: "TheCastleDev/\(name)", description: desc,
@@ -43,6 +43,7 @@ enum Detector {
     static func extraProjects() -> [HubProject] {
         // Millennial: gestionado como parche/fuente (no es repo gaming de TheCastleDev).
         let managed = NSHomeDirectory() + "/MacProt/Sources/Millennium"
+        let blenderManaged = NSHomeDirectory() + "/Documents/Programacion/Generic/Blender-NVMTL"
         return [
             HubProject(
                 name: "Millennial",
@@ -58,7 +59,25 @@ enum Detector {
                 localPath: nil,
                 kind: .steamPatch,
                 cloneURL: "https://github.com/shdwmtr/millennium.git",
-                managedInstallPath: managed
+                managedInstallPath: managed,
+                category: .gaming
+            ),
+            HubProject(
+                name: "Blender-NVMTL",
+                fullName: "TheCastleDev/Blender-NVMTL",
+                description: "Patcher de Blender para GPUs NVIDIA con NVMTL (Hackintosh/macOS).",
+                htmlURL: "https://github.com/TheCastleDev/Blender-NVMTL",
+                homepage: nil,
+                language: "Swift",
+                topics: ["blender", "nvmtl", "macos", "patch"],
+                updatedAt: nil,
+                isPrivate: false,
+                stargazersCount: 0,
+                localPath: nil,
+                kind: .normal,
+                cloneURL: "https://github.com/TheCastleDev/Blender-NVMTL.git",
+                managedInstallPath: blenderManaged,
+                category: .other
             )
         ]
     }

@@ -49,13 +49,16 @@ final class HubModel: ObservableObject {
         Task { await refresh() }
     }
 
+    @Published var category: ProjectCategory = .gaming
+
     var filteredProjects: [HubProject] {
         let q = search.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return projects }
-        return projects.filter {
-            $0.name.lowercased().contains(q) ||
-            $0.description.lowercased().contains(q) ||
-            $0.topics.joined(separator: " ").lowercased().contains(q)
+        return projects.filter { p in
+            guard p.category == category else { return false }
+            guard !q.isEmpty else { return true }
+            return p.name.lowercased().contains(q) ||
+                p.description.lowercased().contains(q) ||
+                p.topics.joined(separator: " ").lowercased().contains(q)
         }
     }
 

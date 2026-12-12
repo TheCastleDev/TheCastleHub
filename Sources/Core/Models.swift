@@ -5,6 +5,11 @@ enum ProjectKind: String, Codable, Hashable {
     case steamPatch
 }
 
+enum ProjectCategory: String, Codable, CaseIterable, Hashable {
+    case gaming = "Gaming"
+    case other = "Otros"
+}
+
 struct HubProject: Codable, Identifiable, Hashable {
     var id: String { fullName.isEmpty ? name : fullName }
     let name: String
@@ -23,6 +28,7 @@ struct HubProject: Codable, Identifiable, Hashable {
     /// Para proyectos gestionados fuera del flujo GitHub (ej. Millennial)
     var cloneURL: String? = nil
     var managedInstallPath: String? = nil
+    var category: ProjectCategory = .gaming
 
     var displayDescription: String {
         let d = description.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -71,7 +77,7 @@ struct HubSettings: Codable {
     ]
     var lastRefresh: Date? = nil
 
-    static let supportDir = NSHomeDirectory() + "/Library/Application Support/TheCastlesGamingHub"
+    static let supportDir = NSHomeDirectory() + "/Library/Application Support/TheCastleHub"
     static let configPath = supportDir + "/config.json"
     static let cachePath = supportDir + "/projects-cache.json"
 

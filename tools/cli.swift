@@ -2,14 +2,14 @@ import Foundation
 
 func usage() {
     print("""
-    thecastlegub - TheCastle's GamingHub CLI
+    thecastlehub - TheCastleHub CLI
 
     Uso:
-      thecastlegub status
-      thecastlegub projects
-      thecastlegub refresh
-      thecastlegub open <name>
-      thecastlegub clone <name>
+      thecastlehub status
+      thecastlehub projects
+      thecastlehub refresh
+      thecastlehub open <name>
+      thecastlehub clone <name>
     """)
 }
 

@@ -175,10 +175,12 @@ enum ProjectActions {
             steam + "/millennium",
             millennium,
             steam + "/Steam.AppBundle/Steam/Contents/MacOS/millennium",
+            "/usr/local/lib/millennium",
         ]
         let found = signals.filter { fm.fileExists(atPath: $0) }
         if found.isEmpty {
-            details.append("Instalación en Steam: no detectada (requiere aplicar/parchear Millennium en macOS)")
+            details.append("Parche aplicado en Steam: NO (por eso no aparece en Steam)")
+            details.append("Acción manual (valida antes): ejecutar scripts/macos/install_macos.sh desde la fuente.")
             ok = false
         } else {
             details.append("Instalación en Steam: detectada")
@@ -192,7 +194,7 @@ enum ProjectActions {
             details.append("install_macos.sh: \(fm.fileExists(atPath: installSh) ? "sí" : "no")")
         }
 
-        details.append("Nota: Millennium macOS aún necesita port/validación real en Steam Intel/Silicon.")
-        return ProjectHealth(summary: ok ? "Detectado (revisar)" : "No aplicado / incompleto", ok: ok, details: details)
+        details.append("Nota: Millennium es parche/framework para Steam; en macOS necesita port/validación real. Clonar la fuente no lo aplica a Steam.")
+        return ProjectHealth(summary: ok ? "Detectado en Steam" : "No aplicado a Steam", ok: ok, details: details)
     }
 }
