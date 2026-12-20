@@ -1,0 +1,1168 @@
+diff --git a/scripts/macos/install_macos.sh b/scripts/macos/install_macos.sh
+index a78fa71c..c62d9258 100755
+--- a/scripts/macos/install_macos.sh
++++ b/scripts/macos/install_macos.sh
+@@ -2,13 +2,13 @@
+ 
+ set -euo pipefail
+ 
+-readonly REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
++readonly REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+ readonly PROXY_SOURCE="${REPO_ROOT}/src/bootstrap/macos/tier0_proxy.cc"
+ readonly DEFAULT_STEAM_DIR="${HOME}/Library/Application Support/Steam/Steam.AppBundle/Steam/Contents/MacOS"
+-readonly DEFAULT_WRAPPER_BUILD_DIR="${REPO_ROOT}/build/osx-debug/src/bootstrap/macos"
++readonly DEFAULT_WRAPPER_BUILD_DIR="${REPO_ROOT}/build/osx-release"
+ readonly DEFAULT_RUNTIME_SEARCH_DIRS=(
+-    "${REPO_ROOT}/build/osx-debug/src"
+-    "${REPO_ROOT}/build/osx-release/src"
++    "${REPO_ROOT}/build/osx-release"
++    "${REPO_ROOT}/build/osx-debug"
+     "${REPO_ROOT}/build/src"
+     "${REPO_ROOT}/build"
+ )
+@@ -213,9 +213,9 @@ copy_wrapper_assets_into_runtime() {
+     local loader_target_dir="${asset_root}/loader"
+     local chunks_target_dir="${loader_target_dir}/chunks"
+ 
+-    local loader_entry="${REPO_ROOT}/src/typescript/sdk/packages/loader/build/millennium.js"
+-    local chunks_source_dir="${REPO_ROOT}/src/typescript/sdk/packages/loader/build/chunks"
+-    local frontend_source="${REPO_ROOT}/build/frontend.bin"
++    local loader_entry="${REPO_ROOT}/src/typescript/sdk/build/millennium.js"
++    local chunks_source_dir="${REPO_ROOT}/src/typescript/sdk/build/chunks"
++    local frontend_source="${REPO_ROOT}/src/typescript/.frontend.bin"
+ 
+     [ -f "${loader_entry}" ] || fail "Missing loader entry asset: ${loader_entry}"
+     [ -d "${chunks_source_dir}" ] || fail "Missing loader chunks directory: ${chunks_source_dir}"
+diff --git a/src/bindings/default_cfg.cc b/src/bindings/default_cfg.cc
+index 1aff3f18..59ae1da9 100644
+--- a/src/bindings/default_cfg.cc
++++ b/src/bindings/default_cfg.cc
+@@ -55,6 +55,7 @@ json head::get_default_config()
+             { "onMillenniumUpdate", static_cast<int>(updateBehavior) },
+             { "millenniumUpdateChannel", "stable" },
+             { "shouldShowThemePluginUpdateNotifications", true },
++            { "allowCppPlugins", false },
+             { "accentColor", "DEFAULT_ACCENT_COLOR" }
+         } },
+         { "misc", {
+diff --git a/src/engine/cdp_connector.cc b/src/engine/cdp_connector.cc
+index 892950ff..0286aa7f 100644
+--- a/src/engine/cdp_connector.cc
++++ b/src/engine/cdp_connector.cc
+@@ -365,6 +365,377 @@ void socket_utils::connect_socket(std::shared_ptr<socket_utils::socket_t> socket
+     close(write_fd);
+     logger.log("Disconnected from [{}] module...", name);
+ }
++#elif defined(__APPLE__)
++#include <array>
++#include <arpa/inet.h>
++#include <cerrno>
++#include <condition_variable>
++#include <cstdint>
++#include <cstdlib>
++#include <format>
++#include <mutex>
++#include <netdb.h>
++#include <stdexcept>
++#include <string>
++#include <string_view>
++#include <sys/socket.h>
++#include <unistd.h>
++#include <vector>
++#include <CommonCrypto/CommonDigest.h>
++#include "millennium/millennium_lifecycle.h"
++
++namespace
++{
++constexpr size_t kMaxHttpResponse = 1024 * 1024;
++constexpr uint64_t kMaxWebSocketFrame = 64ULL * 1024ULL * 1024ULL;
++constexpr char kBase64Alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
++constexpr char kWebSocketGuid[] = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
++
++static std::string base64_encode(const uint8_t* input, size_t length)
++{
++    std::string output;
++    output.reserve(((length + 2) / 3) * 4);
++    for (size_t offset = 0; offset < length; offset += 3) {
++        const uint32_t a = input[offset];
++        const uint32_t b = offset + 1 < length ? input[offset + 1] : 0;
++        const uint32_t c = offset + 2 < length ? input[offset + 2] : 0;
++        const uint32_t block = (a << 16) | (b << 8) | c;
++        output.push_back(kBase64Alphabet[(block >> 18) & 0x3f]);
++        output.push_back(kBase64Alphabet[(block >> 12) & 0x3f]);
++        output.push_back(offset + 1 < length ? kBase64Alphabet[(block >> 6) & 0x3f] : '=');
++        output.push_back(offset + 2 < length ? kBase64Alphabet[block & 0x3f] : '=');
++    }
++    return output;
++}
++
++static bool send_all(int fd, const uint8_t* data, size_t length)
++{
++    size_t sent = 0;
++    while (sent < length) {
++        const ssize_t written = send(fd, data + sent, length - sent, 0);
++        if (written < 0 && errno == EINTR) continue;
++        if (written <= 0) return false;
++        sent += static_cast<size_t>(written);
++    }
++    return true;
++}
++
++static bool recv_exact(int fd, uint8_t* output, size_t length)
++{
++    size_t received = 0;
++    while (received < length) {
++        const ssize_t count = recv(fd, output + received, length - received, 0);
++        if (count < 0 && errno == EINTR) continue;
++        if (count <= 0) return false;
++        received += static_cast<size_t>(count);
++    }
++    return true;
++}
++
++static int connect_tcp(const std::string& host, uint16_t port)
++{
++    if (host != "127.0.0.1" && host != "localhost" && host != "[::1]") {
++        throw std::runtime_error("Steam DevTools URL is not loopback");
++    }
++
++    addrinfo hints{};
++    hints.ai_family = AF_UNSPEC;
++    hints.ai_socktype = SOCK_STREAM;
++    addrinfo* addresses = nullptr;
++    const std::string service = std::to_string(port);
++    const int lookup = getaddrinfo(host == "[::1]" ? "::1" : host.c_str(), service.c_str(), &hints, &addresses);
++    if (lookup != 0) throw std::runtime_error(std::string("getaddrinfo failed: ") + gai_strerror(lookup));
++
++    int connected = -1;
++    for (addrinfo* address = addresses; address; address = address->ai_next) {
++        const int fd = socket(address->ai_family, address->ai_socktype, address->ai_protocol);
++        if (fd < 0) continue;
++        int no_sigpipe = 1;
++        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &no_sigpipe, sizeof(no_sigpipe));
++        if (connect(fd, address->ai_addr, address->ai_addrlen) == 0) {
++            connected = fd;
++            break;
++        }
++        close(fd);
++    }
++    freeaddrinfo(addresses);
++    if (connected < 0) throw std::runtime_error(std::format("Could not connect to Steam DevTools at {}:{} (errno {})", host, port, errno));
++    return connected;
++}
++
++static std::string recv_http_response(int fd)
++{
++    std::string response;
++    char buffer[4096];
++    while (response.size() < kMaxHttpResponse) {
++        const ssize_t count = recv(fd, buffer, sizeof(buffer), 0);
++        if (count < 0 && errno == EINTR) continue;
++        if (count <= 0) break;
++        response.append(buffer, static_cast<size_t>(count));
++        if (response.find("\r\n\r\n") != std::string::npos) {
++            const size_t body_start = response.find("\r\n\r\n") + 4;
++            const size_t content_length_at = response.find("Content-Length:");
++            if (content_length_at != std::string::npos) {
++                const size_t value_start = content_length_at + sizeof("Content-Length:") - 1;
++                const size_t line_end = response.find("\r\n", value_start);
++                const size_t body_length = static_cast<size_t>(std::stoull(response.substr(value_start, line_end - value_start)));
++                if (response.size() >= body_start + body_length) break;
++            }
++        }
++    }
++    if (response.size() >= kMaxHttpResponse) throw std::runtime_error("Steam DevTools HTTP response exceeded limit");
++    return response;
++}
++
++static std::string fetch_browser_websocket_url(uint16_t port)
++{
++    const int fd = connect_tcp("127.0.0.1", port);
++    const std::string request = std::format("GET /json/version HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n", port);
++    const bool sent = send_all(fd, reinterpret_cast<const uint8_t*>(request.data()), request.size());
++    std::string response;
++    if (sent) response = recv_http_response(fd);
++    close(fd);
++
++    const size_t header_end = response.find("\r\n\r\n");
++    if (!sent || header_end == std::string::npos || response.find(" 200 ") == std::string::npos) {
++        throw std::runtime_error("Steam DevTools /json/version request failed");
++    }
++    const auto body = nlohmann::json::parse(response.substr(header_end + 4));
++    const std::string url = body.value("webSocketDebuggerUrl", std::string{});
++    if (url.empty()) throw std::runtime_error("Steam DevTools did not provide webSocketDebuggerUrl");
++    return url;
++}
++
++struct websocket_endpoint
++{
++    std::string host;
++    std::string path;
++    uint16_t port{ 0 };
++};
++
++static websocket_endpoint parse_websocket_url(const std::string& url)
++{
++    constexpr std::string_view scheme = "ws://";
++    if (!url.starts_with(scheme)) throw std::runtime_error("Steam DevTools returned an unsupported WebSocket URL");
++    const size_t host_start = scheme.size();
++    const size_t path_start = url.find('/', host_start);
++    const std::string host_port = url.substr(host_start, path_start == std::string::npos ? std::string::npos : path_start - host_start);
++    const size_t colon = host_port.rfind(':');
++    if (colon == std::string::npos) throw std::runtime_error("Steam DevTools WebSocket URL has no port");
++
++    websocket_endpoint endpoint;
++    endpoint.host = host_port.substr(0, colon);
++    const unsigned long port = std::stoul(host_port.substr(colon + 1));
++    if (port == 0 || port > 65535) throw std::runtime_error("Steam DevTools WebSocket port is invalid");
++    endpoint.port = static_cast<uint16_t>(port);
++    endpoint.path = path_start == std::string::npos ? "/" : url.substr(path_start);
++    return endpoint;
++}
++
++static std::string random_websocket_key()
++{
++    std::array<uint8_t, 16> nonce{};
++    arc4random_buf(nonce.data(), nonce.size());
++    return base64_encode(nonce.data(), nonce.size());
++}
++
++static int connect_websocket(const websocket_endpoint& endpoint)
++{
++    const int fd = connect_tcp(endpoint.host, endpoint.port);
++    const std::string key = random_websocket_key();
++    const std::string request = std::format(
++        "GET {} HTTP/1.1\r\nHost: {}:{}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {}\r\nSec-WebSocket-Version: 13\r\nOrigin: http://127.0.0.1\r\n\r\n",
++        endpoint.path, endpoint.host, endpoint.port, key);
++
++    if (!send_all(fd, reinterpret_cast<const uint8_t*>(request.data()), request.size())) {
++        close(fd);
++        throw std::runtime_error("Failed to send Steam DevTools WebSocket handshake");
++    }
++
++    std::string response;
++    char buffer[1024];
++    while (response.find("\r\n\r\n") == std::string::npos && response.size() < kMaxHttpResponse) {
++        const ssize_t count = recv(fd, buffer, sizeof(buffer), 0);
++        if (count < 0 && errno == EINTR) continue;
++        if (count <= 0) break;
++        response.append(buffer, static_cast<size_t>(count));
++    }
++
++    bool valid = response.starts_with("HTTP/1.1 101 ") || response.starts_with("HTTP/1.0 101 ");
++    const size_t accept_at = response.find("Sec-WebSocket-Accept:");
++    if (accept_at != std::string::npos) {
++        const size_t value_start = accept_at + sizeof("Sec-WebSocket-Accept:") - 1;
++        const size_t value_end = response.find("\r\n", value_start);
++        const std::string received_accept = response.substr(value_start, value_end - value_start);
++        std::string trimmed = received_accept;
++        while (!trimmed.empty() && (trimmed.front() == ' ' || trimmed.front() == '\t')) trimmed.erase(trimmed.begin());
++        while (!trimmed.empty() && (trimmed.back() == ' ' || trimmed.back() == '\t')) trimmed.pop_back();
++        const std::string digest_input = key + kWebSocketGuid;
++        std::array<uint8_t, CC_SHA1_DIGEST_LENGTH> digest{};
++        CC_SHA1(reinterpret_cast<const uint8_t*>(digest_input.data()), static_cast<CC_LONG>(digest_input.size()), digest.data());
++        valid = valid && trimmed == base64_encode(digest.data(), digest.size());
++    } else {
++        valid = false;
++    }
++
++    if (!valid) {
++        close(fd);
++        throw std::runtime_error("Steam DevTools WebSocket handshake was rejected");
++    }
++    return fd;
++}
++
++static bool websocket_send_frame(int fd, std::mutex& write_mutex, uint8_t opcode, const std::string& payload)
++{
++    if (payload.size() > kMaxWebSocketFrame) return false;
++    std::lock_guard<std::mutex> lock(write_mutex);
++
++    std::vector<uint8_t> frame;
++    frame.reserve(payload.size() + 14);
++    frame.push_back(static_cast<uint8_t>(0x80 | (opcode & 0x0f)));
++    if (payload.size() <= 125) {
++        frame.push_back(static_cast<uint8_t>(0x80 | payload.size()));
++    } else if (payload.size() <= 0xffff) {
++        frame.push_back(0x80 | 126);
++        frame.push_back(static_cast<uint8_t>((payload.size() >> 8) & 0xff));
++        frame.push_back(static_cast<uint8_t>(payload.size() & 0xff));
++    } else {
++        frame.push_back(0x80 | 127);
++        const uint64_t length = payload.size();
++        for (int shift = 56; shift >= 0; shift -= 8) frame.push_back(static_cast<uint8_t>((length >> shift) & 0xff));
++    }
++
++    std::array<uint8_t, 4> mask{};
++    arc4random_buf(mask.data(), mask.size());
++    frame.insert(frame.end(), mask.begin(), mask.end());
++    for (size_t index = 0; index < payload.size(); ++index) {
++        frame.push_back(static_cast<uint8_t>(payload[index]) ^ mask[index % mask.size()]);
++    }
++    return send_all(fd, frame.data(), frame.size());
++}
++
++static bool websocket_read_frame(int fd, std::shared_ptr<cdp_client> cdp, std::mutex& write_mutex)
++{
++    std::string fragmented_payload;
++    uint8_t header[2]{};
++    while (cdp->is_active()) {
++        if (!recv_exact(fd, header, sizeof(header))) return false;
++        const bool final_frame = (header[0] & 0x80) != 0;
++        const uint8_t opcode = header[0] & 0x0f;
++        const bool masked = (header[1] & 0x80) != 0;
++        uint64_t payload_length = header[1] & 0x7f;
++
++        if (payload_length == 126) {
++            uint8_t extended[2]{};
++            if (!recv_exact(fd, extended, sizeof(extended))) return false;
++            payload_length = (static_cast<uint64_t>(extended[0]) << 8) | extended[1];
++        } else if (payload_length == 127) {
++            uint8_t extended[8]{};
++            if (!recv_exact(fd, extended, sizeof(extended))) return false;
++            payload_length = 0;
++            for (const uint8_t byte : extended) payload_length = (payload_length << 8) | byte;
++        }
++
++        if (payload_length > kMaxWebSocketFrame) {
++            logger.warn("Steam DevTools sent an oversized WebSocket frame.");
++            return false;
++        }
++
++        std::array<uint8_t, 4> mask{};
++        if (masked && !recv_exact(fd, mask.data(), mask.size())) return false;
++        std::string payload(static_cast<size_t>(payload_length), '\0');
++        if (payload_length && !recv_exact(fd, reinterpret_cast<uint8_t*>(payload.data()), static_cast<size_t>(payload_length))) return false;
++        if (masked) {
++            for (size_t index = 0; index < payload.size(); ++index) payload[index] = static_cast<char>(static_cast<uint8_t>(payload[index]) ^ mask[index % mask.size()]);
++        }
++
++        if (opcode == 0x8) return false;
++        if (opcode == 0x9) {
++            if (!websocket_send_frame(fd, write_mutex, 0xA, payload)) return false;
++            continue;
++        }
++        if (opcode == 0xA) continue;
++        if (opcode == 0x1 || opcode == 0x2) {
++            fragmented_payload = std::move(payload);
++        } else if (opcode == 0x0) {
++            fragmented_payload.append(payload);
++        } else {
++            continue;
++        }
++
++        if (final_frame && !fragmented_payload.empty()) {
++            cdp->handle_message(fragmented_payload);
++            fragmented_payload.clear();
++        }
++    }
++    return false;
++}
++} // namespace
++
++void socket_utils::connect_socket(std::shared_ptr<socket_utils::socket_t> socket_props)
++{
++    const std::string name = socket_props->name;
++    const auto on_connect_cb = socket_props->on_connect;
++    const char* configured_port = std::getenv("MILLENNIUM_DEBUG_PORT");
++    if (!on_connect_cb || !configured_port || configured_port[0] == '\0') {
++        LOG_ERROR("[{}] Missing onConnect callback or MILLENNIUM_DEBUG_PORT.", name);
++        return;
++    }
++
++    int fd = -1;
++    try {
++        const unsigned long port_value = std::stoul(configured_port);
++        if (port_value == 0 || port_value > 65535) throw std::runtime_error("MILLENNIUM_DEBUG_PORT is invalid");
++        const uint16_t port = static_cast<uint16_t>(port_value);
++        const std::string websocket_url = fetch_browser_websocket_url(port);
++        const websocket_endpoint endpoint = parse_websocket_url(websocket_url);
++        fd = connect_websocket(endpoint);
++
++        auto write_mutex = std::make_shared<std::mutex>();
++        auto cdp = std::make_shared<cdp_client>([fd, write_mutex](const std::string& payload)
++        {
++            return websocket_send_frame(fd, *write_mutex, 0x1, payload);
++        });
++
++        logger.log("[{}] Connected to Steam DevTools WebSocket at port {}.", name, endpoint.port);
++        std::thread read_thread([fd, cdp, write_mutex, name]()
++        {
++            websocket_read_frame(fd, cdp, *write_mutex);
++            logger.log("[{}] DevTools WebSocket read loop exited.", name);
++        });
++
++        try {
++            on_connect_cb(cdp);
++        } catch (const std::exception& e) {
++            LOG_ERROR("[{}] Exception in onConnect: {}", name, e.what());
++        }
++
++        auto connection_closed = std::make_shared<std::atomic<bool>>(false);
++        std::thread terminate_watcher([fd, cdp, connection_closed]()
++        {
++            std::unique_lock<std::mutex> lock(millennium_lifecycle::get().terminate.mtx);
++            millennium_lifecycle::get().terminate.cv.wait(lock, [&]
++            {
++                return millennium_lifecycle::get().terminate.flag.load() || connection_closed->load();
++            });
++            if (millennium_lifecycle::get().terminate.flag.load()) {
++                shutdown(fd, SHUT_RDWR);
++                cdp->shutdown();
++            }
++        });
++
++        if (read_thread.joinable()) read_thread.join();
++        cdp->shutdown();
++        connection_closed->store(true);
++        millennium_lifecycle::get().terminate.cv.notify_all();
++        if (terminate_watcher.joinable()) terminate_watcher.join();
++        close(fd);
++        logger.log("Disconnected from [{}] module...", name);
++    } catch (const std::exception& e) {
++        if (fd >= 0) close(fd);
++        LOG_ERROR("[{}] macOS DevTools WebSocket connection failed: {}", name, e.what());
++    }
++}
+ #else
+ void socket_utils::connect_socket(std::shared_ptr<socket_utils::socket_t> socket_props)
+ {
+diff --git a/src/engine/child_process.cc b/src/engine/child_process.cc
+index cd519221..d9fad333 100644
+--- a/src/engine/child_process.cc
++++ b/src/engine/child_process.cc
+@@ -545,13 +545,19 @@ std::unique_ptr<PluginProcess> spawn_plugin_process(const std::string& plugin_na
+ #ifdef _WIN32
+     plugin_ipc::socket_fd server_fd = static_cast<plugin_ipc::socket_fd>(::socket(AF_UNIX, SOCK_STREAM, 0));
+     if (server_fd == INVALID_SOCKET) {
+-#else
++#elif defined(__linux__)
+     plugin_ipc::socket_fd server_fd = static_cast<plugin_ipc::socket_fd>(::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0));
+     if (server_fd < 0) {
++#else
++    plugin_ipc::socket_fd server_fd = static_cast<plugin_ipc::socket_fd>(::socket(AF_UNIX, SOCK_STREAM, 0));
++    if (server_fd < 0) {
+ #endif
+         LOG_ERROR("[spawn] socket() failed for plugin '{}'", plugin_name);
+         return nullptr;
+     }
++#if !defined(_WIN32) && !defined(__linux__)
++    ::fcntl(server_fd, F_SETFD, FD_CLOEXEC);
++#endif
+ 
+     sockaddr_un addr{};
+     addr.sun_family = AF_UNIX;
+diff --git a/src/engine/plugin_loader.cc b/src/engine/plugin_loader.cc
+index 86e5ffc0..cd92d7fc 100644
+--- a/src/engine/plugin_loader.cc
++++ b/src/engine/plugin_loader.cc
+@@ -179,6 +179,8 @@ void plugin_loader::devtools_connection_hdlr(std::shared_ptr<cdp_client> cdp)
+ 
+ void plugin_loader::init()
+ {
++    m_plugin_manager->init();
++
+     m_network_hook_ctl = std::make_shared<network_hook_ctl>(m_plugin_manager);
+ 
+     m_millennium_backend = std::make_shared<head::millennium_backend>(m_network_hook_ctl, m_plugin_manager, m_millennium_updater);
+@@ -193,8 +195,6 @@ void plugin_loader::init()
+     m_enabledPluginsPtr = std::make_shared<std::vector<plugin_manager::plugin_t>>(m_plugin_manager->get_enabled_backends());
+     register_packed_plugin_resources(*m_plugin_ptr);
+ 
+-    m_plugin_manager->init();
+-
+     /** setup steam hooks once backends have loaded */
+     m_backend_event_dispatcher->on_all_backends_ready(platform::wait_for_backend_load);
+ }
+@@ -274,7 +274,7 @@ void plugin_loader::register_packed_plugin_resources(const std::vector<plugin_ma
+ 
+         const std::string base = std::string(m_network_hook_ctl->get_ftp_url()) + "star/" + plugin.plugin_name + "/";
+ 
+-        if (!m_plugin_manager->is_enabled(plugin.plugin_name)) {
++        if (!m_plugin_manager->is_enabled(plugin.plugin_name) || !m_plugin_manager->is_plugin_runtime_allowed(plugin)) {
+             if (plugin.has_frontend_js) m_network_hook_ctl->unregister_virtual_resource(base + "bundle.js");
+             if (plugin.has_webkit_js) m_network_hook_ctl->unregister_virtual_resource(base + "webkit.js");
+             continue;
+@@ -311,7 +311,7 @@ void plugin_loader::setup_webkit_shims()
+     const auto plugins = this->m_plugin_manager->get_all_plugins();
+ 
+     for (auto& plugin : plugins) {
+-        if (!m_plugin_manager->is_enabled(plugin.plugin_name)) continue;
++        if (!m_plugin_manager->is_enabled(plugin.plugin_name) || !m_plugin_manager->is_plugin_runtime_allowed(plugin)) continue;
+ 
+         if (plugin.format == plugin_manager::plugin_format::star) {
+             if (plugin.has_webkit_js) {
+@@ -342,6 +342,8 @@ std::string plugin_loader::cdp_generate_shim_module()
+     std::vector<std::string> script_list;
+     std::vector<plugin_manager::plugin_t> plugins = m_plugin_manager->get_all_plugins();
+ 
++    std::erase_if(plugins, [this](const auto& plugin) { return !m_plugin_manager->is_plugin_runtime_allowed(plugin); });
++
+     /** Inject frontends in dependency order. Only this local list is sorted; the
+      *  enumeration order seen by the settings UI stays untouched. */
+     m_plugin_manager->sort_by_dependencies(plugins);
+@@ -351,7 +353,7 @@ std::string plugin_loader::cdp_generate_shim_module()
+     script_list.push_back(std::format("{}{}/millennium-frontend.js", m_network_hook_ctl->get_ftp_url(), GetScrambledApiPathToken()));
+ 
+     for (auto& plugin : plugins) {
+-        if (!m_plugin_manager->is_enabled(plugin.plugin_name)) {
++        if (!m_plugin_manager->is_enabled(plugin.plugin_name) || !m_plugin_manager->is_plugin_runtime_allowed(plugin)) {
+             continue;
+         }
+ 
+@@ -545,6 +547,10 @@ void plugin_loader::inject_frontend_shims(bool reload_frontend)
+ 
+ void plugin_loader::start_plugin_frontends()
+ {
++    // Keep reconnects iterative. On macOS there is no Linux pipe-generation
++    // condition variable, so recursive retries can exhaust the thread stack
++    // when Steam's CEF socket closes during startup.
++    while (true) {
+     if (millennium_lifecycle::get().terminate.flag.load()) {
+         logger.log("Terminating frontend thread pool...");
+         return;
+@@ -598,10 +604,12 @@ void plugin_loader::start_plugin_frontends()
+         logger.log("Steam is shutting down, terminating frontend thread pool...");
+         return;
+     }
++#elif __APPLE__
++    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+ #endif
+ 
+     logger.warn("Reconnecting to Steam...");
+-    this->start_plugin_frontends();
++    }
+ }
+ 
+ /* debug function, just for developers */
+diff --git a/src/engine/plugin_manager.cc b/src/engine/plugin_manager.cc
+index ce8b91fb..4fd9a3e2 100644
+--- a/src/engine/plugin_manager.cc
++++ b/src/engine/plugin_manager.cc
+@@ -37,6 +37,12 @@
+ #include "millennium/semver.h"
+ #include "millennium/star_parser.h"
+ #include <format>
++#include <fstream>
++#include <optional>
++#include <string_view>
++#ifndef _WIN32
++#include <dlfcn.h>
++#endif
+ #ifdef _WIN32
+ #include <windows.h>
+ #endif
+@@ -45,6 +51,126 @@ plugin_manager::plugin_manager()
+ {
+ }
+ 
++plugin_manager::~plugin_manager()
++{
++    for (auto& [name, module] : m_cpp_modules) {
++        (void)name;
++        if (module.shutdown) {
++            try {
++                module.shutdown();
++            } catch (...) {
++                logger.warn("Native C++ plugin shutdown callback threw an exception.");
++            }
++        }
++#ifdef _WIN32
++        if (module.handle) FreeLibrary(static_cast<HMODULE>(module.handle));
++#else
++        if (module.handle) dlclose(module.handle);
++#endif
++    }
++}
++
++static bool cpp_plugins_allowed()
++{
++    const auto value = CONFIG.get({ "general", "allowCppPlugins" }, false);
++    return value.is_boolean() && value.get<bool>();
++}
++
++bool plugin_manager::is_plugin_runtime_allowed(const plugin_t& plugin) const
++{
++    if (!plugin.plugin_json.value("requiresCpp", false)) return true;
++    return cpp_plugins_allowed() && m_cpp_modules.contains(plugin.plugin_name);
++}
++
++void plugin_manager::load_required_cpp_modules()
++{
++    if (!m_cpp_modules.empty()) return;
++    m_cpp_modules.clear();
++    const auto plugins = get_all_plugins();
++    const bool allow_cpp = cpp_plugins_allowed();
++
++    for (const auto& plugin : plugins) {
++        if (!plugin.plugin_json.value("requiresCpp", false) || !is_enabled(plugin.plugin_name)) continue;
++
++        if (!allow_cpp) {
++            logger.warn("Plugin '{}' requires native C++ code and is blocked. Enable General > Native plugins and restart Steam to allow it.", plugin.plugin_name);
++            continue;
++        }
++
++        if (plugin.format != plugin_format::loose_files) {
++            logger.warn("Plugin '{}' requires C++ but native modules are only supported for folder plugins.", plugin.plugin_name);
++            continue;
++        }
++
++#if defined(_WIN32)
++        const auto module_path = plugin.plugin_base_dir / "native" / "millennium_plugin.dll";
++#elif defined(__APPLE__)
++        const auto module_path = plugin.plugin_base_dir / "native" / "libmillennium_plugin.dylib";
++#else
++        const auto module_path = plugin.plugin_base_dir / "native" / "libmillennium_plugin.so";
++#endif
++
++        std::error_code file_error;
++        if (!std::filesystem::is_regular_file(module_path, file_error)) {
++            LOG_ERROR("Plugin '{}' declares requires_cpp=true but its native module is missing: {}", plugin.plugin_name, module_path.string());
++            continue;
++        }
++
++        native_module_t loaded{};
++#ifdef _WIN32
++        const HMODULE handle = LoadLibraryW(module_path.c_str());
++        if (handle) {
++            loaded.handle = handle;
++            loaded.shutdown = reinterpret_cast<void (*)()>(GetProcAddress(handle, "MillenniumPluginUnload"));
++            const auto initialize = reinterpret_cast<bool (*)()>(GetProcAddress(handle, "MillenniumPluginLoad"));
++#else
++        void* handle = dlopen(module_path.c_str(), RTLD_NOW | RTLD_LOCAL);
++        if (handle) {
++            loaded.handle = handle;
++            loaded.shutdown = reinterpret_cast<void (*)()>(dlsym(handle, "MillenniumPluginUnload"));
++            const auto initialize = reinterpret_cast<bool (*)()>(dlsym(handle, "MillenniumPluginLoad"));
++#endif
++            if (!initialize) {
++                LOG_ERROR("Native module for '{}' must export MillenniumPluginLoad.", plugin.plugin_name);
++#ifdef _WIN32
++                FreeLibrary(static_cast<HMODULE>(loaded.handle));
++#else
++                dlclose(loaded.handle);
++#endif
++                continue;
++            }
++
++            bool initialized = false;
++            try {
++                initialized = initialize();
++            } catch (const std::exception& e) {
++                LOG_ERROR("Native module for '{}' failed to initialize: {}", plugin.plugin_name, e.what());
++            } catch (...) {
++                LOG_ERROR("Native module for '{}' failed to initialize with an unknown exception.", plugin.plugin_name);
++            }
++            if (!initialized) {
++                if (loaded.shutdown) loaded.shutdown();
++#ifdef _WIN32
++                FreeLibrary(static_cast<HMODULE>(loaded.handle));
++#else
++                dlclose(loaded.handle);
++#endif
++                continue;
++            }
++
++            m_cpp_modules.emplace(plugin.plugin_name, loaded);
++            logger.log("Loaded native C++ module for plugin '{}' from {}", plugin.plugin_name, module_path.string());
++        } else {
++#ifdef _WIN32
++            logger.error("Failed to load native module for '{}'. Windows error {}", plugin.plugin_name, GetLastError());
++#else
++            const char* error = dlerror();
++            LOG_ERROR("Failed to load native module for '{}': {}", plugin.plugin_name, error ? error : "unknown dlopen error");
++#endif
++        }
++    }
++}
++
+ nlohmann::json reset_enabled_plugins()
+ {
+     CONFIG.set({ "plugins", "enabledPlugins" }, std::vector<std::string>{});
+@@ -68,6 +194,8 @@ int plugin_manager::init()
+             break;
+         }
+     }
++
++    load_required_cpp_modules();
+     return 0;
+ }
+ 
+@@ -154,6 +282,43 @@ void plugin_manager::lint_plugin(nlohmann::json json, std::string pluginName)
+     }
+ }
+ 
++static std::optional<bool> read_requires_cpp_manifest(const std::filesystem::path& plugin_dir)
++{
++    std::ifstream manifest(plugin_dir / "millennium.toml");
++    if (!manifest) return std::nullopt;
++
++    bool in_plugin_section = false;
++    std::string line;
++    while (std::getline(manifest, line)) {
++        const auto first = line.find_first_not_of(" \t\r");
++        if (first == std::string::npos || line[first] == '#') continue;
++        const auto trimmed = std::string_view(line).substr(first);
++        if (trimmed.front() == '[') {
++            in_plugin_section = trimmed == "[plugin]";
++            continue;
++        }
++        if (!in_plugin_section) continue;
++
++        const auto equals = trimmed.find('=');
++        if (equals == std::string_view::npos) continue;
++        auto key = trimmed.substr(0, equals);
++        while (!key.empty() && (key.back() == ' ' || key.back() == '\t')) key.remove_suffix(1);
++        if (key != "requires_cpp") continue;
++
++        auto value = trimmed.substr(equals + 1);
++        const auto comment = value.find('#');
++        if (comment != std::string_view::npos) value = value.substr(0, comment);
++        const auto value_first = value.find_first_not_of(" \t\r");
++        if (value_first == std::string_view::npos) return std::nullopt;
++        value.remove_prefix(value_first);
++        while (!value.empty() && (value.back() == ' ' || value.back() == '\t' || value.back() == '\r')) value.remove_suffix(1);
++        if (value == "true") return true;
++        if (value == "false") return false;
++        return std::nullopt;
++    }
++    return std::nullopt;
++}
++
+ /**
+  * @brief Get the internal data for a plugin.
+  *
+@@ -165,6 +330,9 @@ plugin_manager::plugin_t plugin_manager::get_plugin_internal_metadata(nlohmann::
+ {
+     /** Check if the plugin json contains all the required fields */
+     lint_plugin(json, entry.path().filename().string());
++    if (const auto requires_cpp = read_requires_cpp_manifest(entry.path())) {
++        json["requiresCpp"] = *requires_cpp;
++    }
+ 
+     plugin_manager::plugin_t plugin;
+     plugin.plugin_json = json;
+@@ -227,6 +395,12 @@ std::vector<plugin_manager::plugin_t> plugin_manager::get_all_plugins()
+         LOG_ERROR("Fall back exception caught trying to parse plugins. {}", ex.what());
+     }
+ 
++    for (auto& plugin : plugins) {
++        if (plugin.plugin_json.value("requiresCpp", false)) {
++            plugin.plugin_json["cppAvailable"] = is_plugin_runtime_allowed(plugin);
++        }
++    }
++
+     return plugins;
+ }
+ 
+@@ -239,7 +413,7 @@ std::vector<plugin_manager::plugin_t> plugin_manager::get_enabled_plugins()
+     std::vector<plugin_manager::plugin_t> enabledPlugins;
+ 
+     for (auto& plugin : allPlugins) {
+-        if (this->is_enabled(plugin.plugin_name)) {
++        if (this->is_enabled(plugin.plugin_name) && this->is_plugin_runtime_allowed(plugin)) {
+             enabledPlugins.push_back(plugin);
+         }
+     }
+@@ -528,6 +702,7 @@ void plugin_manager::remove_unrunnable(std::vector<plugin_t>& plugins)
+ std::vector<plugin_manager::plugin_t> plugin_manager::get_enabled_backends()
+ {
+     auto allPlugins = this->get_all_plugins();
++    std::erase_if(allPlugins, [this](const auto& plugin) { return !this->is_plugin_runtime_allowed(plugin); });
+     this->sort_by_dependencies(allPlugins);
+     this->remove_unrunnable(allPlugins);
+ 
+diff --git a/src/include/millennium/plugin_manager.h b/src/include/millennium/plugin_manager.h
+index baa6acc2..befae6bd 100644
+--- a/src/include/millennium/plugin_manager.h
++++ b/src/include/millennium/plugin_manager.h
+@@ -35,6 +35,8 @@
+ #include <mutex>
+ #include <set>
+ #include <string>
++#include <unordered_map>
++#include <unordered_set>
+ #include <vector>
+ 
+ class plugin_manager
+@@ -99,6 +101,11 @@ class plugin_manager
+     int init();
+ 
+     plugin_manager();
++    ~plugin_manager();
++
++    /** Load explicit native modules for enabled plugins when the user opted in. */
++    void load_required_cpp_modules();
++    bool is_plugin_runtime_allowed(const plugin_t& plugin) const;
+ 
+   private:
+     void lint_plugin(json json, std::string pluginName);
+@@ -108,4 +115,10 @@ class plugin_manager
+ 
+     std::mutex m_warning_mutex;
+     std::set<std::string> m_logged_dependency_warnings;
++    struct native_module_t
++    {
++        void* handle = nullptr;
++        void (*shutdown)() = nullptr;
++    };
++    std::unordered_map<std::string, native_module_t> m_cpp_modules;
+ };
+diff --git a/src/instrumentation/internal/loopback_ipc.cc b/src/instrumentation/internal/loopback_ipc.cc
+index da6eca64..d2b7ead5 100644
+--- a/src/instrumentation/internal/loopback_ipc.cc
++++ b/src/instrumentation/internal/loopback_ipc.cc
+@@ -45,8 +45,12 @@
+ #include <windows.h>
+ #else
+ #include <unistd.h>
++#ifdef __APPLE__
++#include <libkern/OSByteOrder.h>
++#else
+ #include <endian.h>
+ #endif
++#endif
+ 
+ using json = nlohmann::json;
+ using namespace mep;
+@@ -85,11 +89,19 @@ static const fd_t INVALID_FD = -1;
+ 
+ static inline uint32_t to_le32(uint32_t x)
+ {
++#ifdef __APPLE__
++    return OSSwapHostToLittleInt32(x);
++#else
+     return htole32(x);
++#endif
+ }
+ static inline uint32_t from_le32(uint32_t x)
+ {
++#ifdef __APPLE__
++    return OSSwapLittleToHostInt32(x);
++#else
+     return le32toh(x);
++#endif
+ }
+ 
+ static bool write_all(fd_t fd, const void* buf, size_t n)
+diff --git a/src/instrumentation/loopback/src/url.rs b/src/instrumentation/loopback/src/url.rs
+index dab4b1a5..772cb71d 100644
+--- a/src/instrumentation/loopback/src/url.rs
++++ b/src/instrumentation/loopback/src/url.rs
+@@ -74,7 +74,7 @@ fn steam_install_path() -> PathBuf {
+ }
+ 
+ #[cfg(target_os = "macos")]
+-fn steam_install_path() {
++fn steam_install_path() -> PathBuf {
+     let home = std::env::var("HOME").unwrap_or_else(|_| "/Users".into());
+     PathBuf::from(home).join("Library/Application Support/Steam")
+ }
+diff --git a/src/locales/english.json b/src/locales/english.json
+index d234bd04..22fba7d9 100644
+--- a/src/locales/english.json
++++ b/src/locales/english.json
+@@ -127,6 +127,10 @@
+     "eOnMillenniumUpdateAutoInstall": "Automatically install",
+     "optionCheckForMillenniumUpdates": "Check for Millennium updates",
+     "optionCheckForThemeAndPluginUpdates": "Check for theme & plugin updates",
++    "headerNativePlugins": "Native plugins",
++    "optionAllowCppPlugins": "Allow plugins that run native C++ code",
++    "optionAllowCppPluginsDescription": "Native modules run inside Steam with the same permissions as Millennium. Only enable this for plugins you trust. Restart Steam for changes to take effect.",
++    "nativeCppUnavailableTooltip": "This plugin needs native C++ support. Enable it in Millennium's General settings and restart Steam; also check that the plugin includes its platform module.",
+     "optionWhenAnUpdateForMillenniumIsAvailable": "When an update for Millennium is available",
+     "optionWhenAPluginOrThemeUpdateIsAvailable": "When a plugin or theme update is available",
+     "headerOnStartup": "On Startup",
+diff --git a/src/locales/spanish.json b/src/locales/spanish.json
+index e84d80f3..52048f04 100644
+--- a/src/locales/spanish.json
++++ b/src/locales/spanish.json
+@@ -125,6 +125,10 @@
+     "eOnMillenniumUpdateAutoInstall": "Instalar automáticamente",
+     "optionCheckForMillenniumUpdates": "Buscar actualizaciones de Millennium",
+     "optionCheckForThemeAndPluginUpdates": "Buscar actualizaciones de temas y complementos",
++    "headerNativePlugins": "Complementos nativos",
++    "optionAllowCppPlugins": "Permitir complementos con código C++ nativo",
++    "optionAllowCppPluginsDescription": "Los módulos nativos se ejecutan dentro de Steam con los mismos permisos que Millennium. Actívalo solo para complementos de confianza. Reinicia Steam para aplicar el cambio.",
++    "nativeCppUnavailableTooltip": "Este complemento requiere soporte C++ nativo. Actívalo en los ajustes generales de Millennium y reinicia Steam; comprueba también que incluya el módulo de tu plataforma.",
+     "optionWhenAnUpdateForMillenniumIsAvailable": "Cuando haya una actualización de Millennium disponible",
+     "optionWhenAPluginOrThemeUpdateIsAvailable": "Cuando haya una actualización de complemento o tema disponible",
+     "headerOnStartup": "En inicio",
+diff --git a/src/platform/macos_menu.mm b/src/platform/macos_menu.mm
+index 9e5613c0..07bb55b0 100644
+--- a/src/platform/macos_menu.mm
++++ b/src/platform/macos_menu.mm
+@@ -32,6 +32,13 @@
+ #import <AppKit/AppKit.h>
+ #import <Foundation/Foundation.h>
+ #import <dispatch/dispatch.h>
++#include <spawn.h>
++#include <cstring>
++#include <string>
++#include <unistd.h>
++#include <vector>
++
++extern "C" char** environ;
+ 
+ static const NSInteger kMillenniumMenuItemTag = 0x4D4C4E4D; // 'MLNM'
+ static const int kMaxMenuInstallAttempts = 90;
+@@ -56,12 +63,49 @@ static const int64_t kMenuInstallRetryDelayNs = 500 * NSEC_PER_MSEC;
+ - (void)openMillenniumURL:(id)sender
+ {
+     NSString* urlString = [(NSMenuItem*)sender representedObject];
+-    NSURL* url = [NSURL URLWithString:urlString];
+-    if (!url) {
++    const char* urlValue = [urlString UTF8String];
++    if (!urlValue || !*urlValue) {
++        return;
++    }
++
++    // Calling NSWorkspace::openURL re-enters Launch Services. On macOS installs
++    // where Steam lives under a Spotlight-excluded Application Support folder,
++    // Launch Services has no registered handler for steam:// and silently fails.
++    // Invoke the real Steam executable with the URL instead; its single-instance
++    // handler forwards the request to the already-running client.
++    NSString* executable = [NSProcessInfo processInfo].environment[@"MILLENNIUM_STEAM_EXECUTABLE"];
++    if (![executable length]) {
++        executable = [NSHomeDirectory() stringByAppendingPathComponent:
++            @"Library/Application Support/Steam/Steam.AppBundle/Steam/Contents/MacOS/steam_osx"];
++    }
++
++    const char* executableValue = [executable fileSystemRepresentation];
++    if (!executableValue || access(executableValue, X_OK) != 0) {
++        NSLog(@"[Millennium] Could not locate Steam to dispatch %@", urlString);
+         return;
+     }
+ 
+-    [[NSWorkspace sharedWorkspace] openURL:url];
++    std::string executableArgument(executableValue);
++    std::string urlArgument(urlValue);
++    std::vector<std::string> environment;
++    for (char** item = environ; item && *item; ++item) {
++        if (std::strncmp(*item, "DYLD_", 5) == 0 || std::strncmp(*item, "MILLENNIUM_", 11) == 0) {
++            continue;
++        }
++        environment.emplace_back(*item);
++    }
++
++    std::vector<char*> childEnvironment;
++    childEnvironment.reserve(environment.size() + 1);
++    for (auto& item : environment) childEnvironment.push_back(item.data());
++    childEnvironment.push_back(nullptr);
++
++    char* arguments[] = { executableArgument.data(), urlArgument.data(), nullptr };
++    pid_t child = 0;
++    const int result = posix_spawn(&child, executableValue, nullptr, nullptr, arguments, childEnvironment.data());
++    if (result != 0) {
++        NSLog(@"[Millennium] Could not dispatch Steam URL %@ (posix_spawn error %d)", urlString, result);
++    }
+ }
+ @end
+ 
+diff --git a/src/typescript/frontend/settings/general/index.tsx b/src/typescript/frontend/settings/general/index.tsx
+index d534a20e..94e6ca19 100644
+--- a/src/typescript/frontend/settings/general/index.tsx
++++ b/src/typescript/frontend/settings/general/index.tsx
+@@ -117,6 +117,14 @@ export const GeneralViewModal: React.FC = () => {
+ 				</Field>
+ 			</DialogControlsSection>
+ 
++			<DialogControlsSection>
++				<SettingsDialogSubHeader>{locale.headerNativePlugins}</SettingsDialogSubHeader>
++
++				<Field label={locale.optionAllowCppPlugins} description={locale.optionAllowCppPluginsDescription}>
++					<Toggle value={config.general.allowCppPlugins} onChange={(e) => handleChange('allowCppPlugins', e)} />
++				</Field>
++			</DialogControlsSection>
++
+ 			<DialogControlsSection>
+ 				<SettingsDialogSubHeader>{locale.headerUpdates}</SettingsDialogSubHeader>
+ 
+diff --git a/src/typescript/frontend/settings/plugins/PluginComponent.tsx b/src/typescript/frontend/settings/plugins/PluginComponent.tsx
+index 4c608d35..fc578940 100644
+--- a/src/typescript/frontend/settings/plugins/PluginComponent.tsx
++++ b/src/typescript/frontend/settings/plugins/PluginComponent.tsx
+@@ -228,7 +228,8 @@ export class RenderPluginComponent extends Component<PluginComponentProps, Rende
+ 
+ 		const formatBytes = (bytes: number) => (bytes >= 1024 * 1024 ? `${(bytes / (1024 * 1024)).toFixed(1)} MB` : `${(bytes / 1024).toFixed(1)} KB`);
+ 
+-		const showMetrics = isEnabled && metrics && metrics.rss_bytes > 0;
++		const runtimeEnabled = isEnabled && (!plugin.data.requiresCpp || plugin.data.cppAvailable === true);
++		const showMetrics = runtimeEnabled && metrics && metrics.rss_bytes > 0;
+ 
+ 		const requirements = Array.isArray(plugin.data.requires) ? plugin.data.requires : [];
+ 		const dependencies = [...requirements, ...(Array.isArray(plugin.data.dependencies) ? plugin.data.dependencies : [])];
+@@ -247,6 +248,14 @@ export class RenderPluginComponent extends Component<PluginComponentProps, Rende
+ 								<span>v{plugin.data.version}</span>
+ 							</div>
+ 						)}
++						{plugin.data.requiresCpp && (
++							<span style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', marginLeft: '6px', padding: '2px 6px', borderRadius: '3px', backgroundColor: '#7137c8', color: '#fff', fontSize: '10px', fontWeight: 700, lineHeight: '14px' }}>C++</span>
++						)}
++						{plugin.data.requiresCpp && !plugin.data.cppAvailable && (
++							<DesktopTooltip toolTipContent={locale.nativeCppUnavailableTooltip} direction="top">
++								<IconsModule.ExclamationPoint color="#d99b24" style={{ marginLeft: '6px' }} />
++							</DesktopTooltip>
++						)}
+ 						{dependencies.length > 0 && (
+ 							<div className="MillenniumPlugins_Dependencies">
+ 								{dependencies.map((spec) => {
+@@ -286,8 +295,8 @@ export class RenderPluginComponent extends Component<PluginComponentProps, Rende
+ 			>
+ 				<Toggle
+ 					key={plugin.data.name}
+-					disabled={plugin.data.name === 'core' || this.props.isLegacy || (!isEnabled && unmetRequirements.length > 0)}
+-					value={this.props.isLegacy ? false : isEnabled}
++					disabled={plugin.data.name === 'core' || this.props.isLegacy || (!isEnabled && unmetRequirements.length > 0) || (plugin.data.requiresCpp === true && plugin.data.cppAvailable !== true)}
++					value={this.props.isLegacy ? false : runtimeEnabled}
+ 					onChange={() => onSelectionChange(index)}
+ 				/>
+ 				<IconButton name="KaratDown" onClick={(ev) => this.showCtxMenu(ev as React.MouseEvent<HTMLButtonElement>)} tooltip={locale.strShowMenu} />
+diff --git a/src/typescript/frontend/types/index.ts b/src/typescript/frontend/types/index.ts
+index 422803c8..d81242db 100644
+--- a/src/typescript/frontend/types/index.ts
++++ b/src/typescript/frontend/types/index.ts
+@@ -138,6 +138,8 @@ export interface Plugin {
+ 	description?: string;
+ 	version?: string;
+ 	useBackend?: boolean;
++	requiresCpp?: boolean;
++	cppAvailable?: boolean;
+ 	backendType?: string;
+ 	dependencies?: string[];
+ 	requires?: string[];
+diff --git a/src/typescript/frontend/utils/AppConfig.ts b/src/typescript/frontend/utils/AppConfig.ts
+index 12108665..759cd17e 100644
+--- a/src/typescript/frontend/utils/AppConfig.ts
++++ b/src/typescript/frontend/utils/AppConfig.ts
+@@ -39,6 +39,7 @@ export interface AppConfig {
+ 		onMillenniumUpdate: OnMillenniumUpdate;
+ 		millenniumUpdateChannel: MillenniumUpdateChannel;
+ 		shouldShowThemePluginUpdateNotifications: boolean;
++		allowCppPlugins: boolean;
+ 		accentColor: SystemAccentColor;
+ 	};
+ 	misc: {
+diff --git a/src/typescript/frontend/utils/url-scheme-handler.ts b/src/typescript/frontend/utils/url-scheme-handler.ts
+index 3418235f..b39bd6b3 100644
+--- a/src/typescript/frontend/utils/url-scheme-handler.ts
++++ b/src/typescript/frontend/utils/url-scheme-handler.ts
+@@ -42,7 +42,7 @@ const contexts: Record<SteamURLContext, (action?: string, option?: string, param
+ 	settings: async (action, option, parameter) => {
+ 		if (!option) {
+ 			Logger.Log('OnRunSteamURL: No option specified, navigating to settings');
+-			Navigation.Navigate('/millennium/settings/' + action);
++			Navigation.Navigate(action ? '/millennium/settings/' + action : '/millennium/settings');
+ 			return;
+ 		}
+ 
+@@ -102,11 +102,10 @@ const contexts: Record<SteamURLContext, (action?: string, option?: string, param
+  * "steam://millennium/settings/devtools/open" -> Open the DevTools window
+  */
+ export const OnRunSteamURL = (_: number, url: string) => {
+-	const [context, action, option, parameter] = url
+-		.replace(/^steam:\/{1,2}/, '/')
+-		.split('/')
+-		.filter((r) => r)
+-		.slice(1) as [SteamURLContext, string, string, string];
++	const parts = url.replace(/^steam:\/{1,2}/, '').split('/').filter(Boolean);
++	const millenniumIndex = parts.indexOf('millennium');
++	const route = millenniumIndex >= 0 ? parts.slice(millenniumIndex + 1) : parts;
++	const [context, action, option, parameter] = route as [SteamURLContext, string, string, string];
+ 	const fn = contexts[context];
+ 
+ 	if (!fn) {
+diff --git a/src/typescript/ttc/src/check-health.ts b/src/typescript/ttc/src/check-health.ts
+index e1086667..fd1fc596 100644
+--- a/src/typescript/ttc/src/check-health.ts
++++ b/src/typescript/ttc/src/check-health.ts
+@@ -29,7 +29,7 @@
+  */
+ 
+ import path from 'path';
+-import { existsSync, readFile } from 'fs';
++import { existsSync, readFile, readFileSync } from 'fs';
+ import { Logger } from './logger';
+ import { PluginJson } from './plugin-json';
+ 
+@@ -69,6 +69,13 @@ export const ValidatePlugin = (bIsMillennium: boolean, target: string): Promise<
+ 
+ 			try {
+ 				const parsed = JSON.parse(data);
++				const manifestPath = path.join(target, 'millennium.toml');
++				if (existsSync(manifestPath)) {
++					const manifest = readFileSync(manifestPath, 'utf8');
++					const section = manifest.match(/(?:^|\n)\[plugin\]\s*\n([\s\S]*?)(?=\n\[|$)/)?.[1];
++					const cpp = section?.match(/^\s*requires_cpp\s*=\s*(true|false)\s*(?:#.*)?$/mi)?.[1]?.toLowerCase();
++					if (cpp) parsed.requiresCpp = cpp === 'true';
++				}
+ 				if (!('name' in parsed)) {
+ 					Logger.error('plugin.json is missing required "name" field');
+ 					reject();
+diff --git a/src/typescript/ttc/src/plugin-json.d.ts b/src/typescript/ttc/src/plugin-json.d.ts
+index 319ecd34..e4f56ecf 100644
+--- a/src/typescript/ttc/src/plugin-json.d.ts
++++ b/src/typescript/ttc/src/plugin-json.d.ts
+@@ -41,5 +41,6 @@ export interface PluginJson {
+ 	splash_image?: string;
+ 	thumbnail?: string;
+ 	useBackend?: boolean;
++	requiresCpp?: boolean;
+ 	version?: string;
+ }
+diff --git a/src/util/file_watcher.cc b/src/util/file_watcher.cc
+index 5d8cb89d..3b88fa99 100644
+--- a/src/util/file_watcher.cc
++++ b/src/util/file_watcher.cc
+@@ -1,9 +1,11 @@
+ #include "millennium/file_watcher.h"
+ 
+-#ifndef _WIN32
++#if defined(__linux__)
+ #include <sys/inotify.h>
+ #include <unistd.h>
+ #include <poll.h>
++#elif !defined(_WIN32)
++#include <thread>
+ #endif
+ 
+ namespace platform
+@@ -105,7 +107,7 @@ void file_watcher::watch_loop()
+     CloseHandle(m_dir_handle);
+     m_dir_handle = INVALID_HANDLE_VALUE;
+ }
+-#else
++#elif defined(__linux__)
+ void file_watcher::watch_loop()
+ {
+     auto lastModTime = std::filesystem::exists(m_file_path) ? std::filesystem::last_write_time(m_file_path) : std::filesystem::file_time_type{};
+@@ -153,5 +155,29 @@ void file_watcher::watch_loop()
+     inotify_rm_watch(inotifyFd, watchFd);
+     close(inotifyFd);
+ }
++#else
++void file_watcher::watch_loop()
++{
++    auto lastModTime = std::filesystem::exists(m_file_path) ? std::filesystem::last_write_time(m_file_path) : std::filesystem::file_time_type{};
++    auto changedAt = std::chrono::steady_clock::now();
++    bool pendingChange = false;
++
++    while (m_running.load()) {
++        std::this_thread::sleep_for(std::chrono::milliseconds(100));
++        if (!m_running.load() || !std::filesystem::exists(m_file_path)) continue;
++
++        const auto currentModTime = std::filesystem::last_write_time(m_file_path);
++        if (currentModTime != lastModTime) {
++            lastModTime = currentModTime;
++            changedAt = std::chrono::steady_clock::now();
++            pendingChange = true;
++        }
++
++        if (pendingChange && std::chrono::steady_clock::now() - changedAt >= m_debounce) {
++            pendingChange = false;
++            if (m_running.load() && m_on_change) m_on_change();
++        }
++    }
++}
+ #endif
+ } // namespace platform

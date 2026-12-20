@@ -21,9 +21,190 @@ struct ProjectHealth: Hashable {
     var summary: String
     var ok: Bool
     var details: [String] = []
+    var patched: Bool = false
+}
+
+enum MillenniumInstallState: Equatable {
+    case absent
+    case installed
+    case updateAvailable
+    case needsRepair
 }
 
 enum ProjectActions {
+    private static let steamAppPath = "/Applications/Steam.app"
+    private static let steamLauncherPath = steamAppPath + "/Contents/MacOS/steam_osx"
+    // Steam on macOS launches the copy maintained in its per-user AppBundle.
+    private static var steamExecutablePath: String {
+        NSHomeDirectory() + "/Library/Application Support/Steam/Steam.AppBundle/Steam/Contents/MacOS/steam_osx"
+    }
+    private static let millenniumAppPath = "/Applications/Steam Millennium.app"
+    private static var steamBackupRoot: String { HubSettings.supportDir + "/Backups/Steam" }
+    private static var steamBackupPath: String { steamBackupRoot + "/steam_osx.original" }
+    private static var steamAppBundleBackupPath: String { steamBackupRoot + "/Steam.app.original" }
+    private static var millenniumRuntimeRoot: String {
+        NSHomeDirectory() + "/Library/Application Support/Millennium/runtime"
+    }
+    private static var millenniumPayloadRoot: String? {
+        let bundled = Bundle.main.resourceURL?.appendingPathComponent("Millennium", isDirectory: true).path
+        if let bundled, FileManager.default.fileExists(atPath: bundled) { return bundled }
+        let executable = CommandLine.arguments.first ?? ""
+        guard !executable.isEmpty else { return nil }
+        let executableDirectory = ((executable as NSString).resolvingSymlinksInPath as NSString).deletingLastPathComponent
+        let adjacent = (executableDirectory as NSString).appendingPathComponent("../Resources/Millennium")
+        return FileManager.default.fileExists(atPath: adjacent) ? (adjacent as NSString).standardizingPath : nil
+    }
+    private static var millenniumPayloadVersion: String? {
+        guard let root = millenniumPayloadRoot,
+              let version = try? String(contentsOfFile: root + "/Version", encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              !version.isEmpty,
+              version.range(of: "^[A-Za-z0-9._-]+$", options: .regularExpression) != nil else { return nil }
+        return version
+    }
+
+    static var latestMillenniumVersion: String { MillenniumRemote.latestKnownVersion ?? millenniumPayloadVersion ?? "desconocida" }
+
+    enum MillenniumRemote {
+        static let repo = "SteamClientHomebrew/Millennium"
+        static let latestReleaseAPI = "https://api.github.com/repos/\(repo)/releases/latest"
+        static let tagsAPI = "https://api.github.com/repos/\(repo)/tags?per_page=1"
+        private static var cachedLatest: String?
+        private static var lastCheck: Date?
+        private static let cacheTTL: TimeInterval = 10 * 60
+
+        static var latestKnownVersion: String? { cachedLatest }
+
+        static func refreshLatest(force: Bool = false) async -> String? {
+            if !force, let lastCheck, Date().timeIntervalSince(lastCheck) < cacheTTL, let cachedLatest {
+                return cachedLatest
+            }
+            if let release = try? await fetchLatestReleaseTag() {
+                cachedLatest = release
+                lastCheck = Date()
+                return release
+            }
+            if let tag = try? await fetchLatestTag() {
+                cachedLatest = tag
+                lastCheck = Date()
+                return tag
+            }
+            return cachedLatest
+        }
+
+        private struct Release: Decodable { let tag_name: String; let prerelease: Bool; let draft: Bool }
+        private struct Tag: Decodable { let name: String }
+
+        private static func fetchLatestReleaseTag() async throws -> String? {
+            guard let url = URL(string: latestReleaseAPI) else { return nil }
+            var req = URLRequest(url: url)
+            req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+            req.setValue("TheCastleHub/0.1", forHTTPHeaderField: "User-Agent")
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            guard let http = resp as? HTTPURLResponse, http.statusCode < 400 else { return nil }
+            let rel = try JSONDecoder().decode(Release.self, from: data)
+            if rel.draft { return nil }
+            return rel.tag_name.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        private static func fetchLatestTag() async throws -> String? {
+            guard let url = URL(string: tagsAPI) else { return nil }
+            var req = URLRequest(url: url)
+            req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+            req.setValue("TheCastleHub/0.1", forHTTPHeaderField: "User-Agent")
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            guard let http = resp as? HTTPURLResponse, http.statusCode < 400 else { return nil }
+            let tags = try JSONDecoder().decode([Tag].self, from: data)
+            return tags.first?.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+    }
+
+    static func refreshMillenniumLatestFromGitHub(force: Bool = false) async {
+        _ = await MillenniumRemote.refreshLatest(force: force)
+    }
+
+    private static func normalizeVersionToken(_ value: String) -> String {
+        var v = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        if v.hasPrefix("v") || v.hasPrefix("V") { v.removeFirst() }
+        return v
+    }
+
+    private static func versionCore(_ value: String) -> [Int] {
+        let clean = normalizeVersionToken(value)
+        let core = clean.split(separator: "-", maxSplits: 1).first.map(String.init) ?? clean
+        return core.split(separator: ".").map { Int($0.filter { $0.isNumber }) ?? 0 }
+    }
+
+    private static func isNewerVersion(_ lhs: String, than rhs: String) -> Bool {
+        let l = versionCore(lhs)
+        let r = versionCore(rhs)
+        guard !l.isEmpty, !r.isEmpty else { return false }
+        let count = max(l.count, r.count)
+        for i in 0..<count {
+            let lv = i < l.count ? l[i] : 0
+            let rv = i < r.count ? r[i] : 0
+            if lv > rv { return true }
+            if lv < rv { return false }
+        }
+        // same numeric core: prefer non-dirty/non-local over dirty local, but don't guess much
+        let lDirty = lhs.contains("dirty") || lhs.contains("-macos-")
+        let rDirty = rhs.contains("dirty") || rhs.contains("-macos-")
+        if lDirty != rDirty { return !lDirty && rDirty }
+        return false
+    }
+
+    private static func installedMillenniumVersion() -> String? {
+        let fm = FileManager.default
+        let bundleInfo = NSDictionary(contentsOfFile: steamAppPath + "/Contents/Info.plist") as? [String: Any] ?? [:]
+        if let v = bundleInfo["MillenniumPayloadVersion"] as? String, !v.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return v
+        }
+        let runtimeVersionPath = millenniumRuntimeRoot + "/current/Version"
+        if let v = try? String(contentsOfFile: runtimeVersionPath, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+           !v.isEmpty { return v }
+        // Legacy: try to infer from runtime directory name
+        if let items = try? fm.contentsOfDirectory(atPath: millenniumRuntimeRoot) {
+            let versions = items.filter { $0 != "current" && !$0.hasPrefix(".") }
+            if let first = versions.sorted().last { return first }
+        }
+        return nil
+    }
+
+    private static var millenniumSourcePath: String {
+        let managed = NSHomeDirectory() + "/MacProt/Sources/Millennium"
+        if FileManager.default.fileExists(atPath: managed + "/.git") { return managed }
+        return managed
+    }
+
+    static func updateMillenniumPayloadFromSource() throws -> String {
+        let source = millenniumSourcePath
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: source + "/.git") else {
+            throw ProjectActionError.commandFailed("No se encontró el checkout de Millennium en \(source)")
+        }
+        _ = try run("/usr/bin/env", ["git", "fetch", "--tags", "origin"], cwd: source)
+        let before = (try? run("/usr/bin/env", ["git", "rev-parse", "--short", "HEAD"], cwd: source)) ?? ""
+        let remote = (try? run("/usr/bin/env", ["git", "rev-parse", "--short", "origin/main"], cwd: source)) ?? ""
+        let status = (try? run("/usr/bin/env", ["git", "status", "--short"], cwd: source)) ?? ""
+        // No destruir cambios locales: sólo avisar si la fuente no está en origin/main.
+        var notes: [String] = []
+        notes.append("Fuente: \(source)")
+        notes.append("HEAD: \(before)")
+        notes.append("origin/main: \(remote)")
+        if !status.isEmpty { notes.append("La fuente tiene cambios locales; se empaquetará tal cual (incluye el port macOS).") }
+        let candidates = [
+            (fm.currentDirectoryPath as NSString).appendingPathComponent("tools/package-millennium.sh"),
+            (NSHomeDirectory() as NSString).appendingPathComponent("Documents/Programacion/Generic/TheCastleHub/tools/package-millennium.sh"),
+            ((Bundle.main.bundlePath as NSString).deletingLastPathComponent as NSString).appendingPathComponent("tools/package-millennium.sh"),
+            "/Users/alejandro/Documents/Programacion/Generic/TheCastleHub/tools/package-millennium.sh"
+        ]
+        guard let script = candidates.first(where: { fm.isExecutableFile(atPath: $0) || fm.fileExists(atPath: $0) }) else {
+            throw ProjectActionError.commandFailed("No se encontró tools/package-millennium.sh en TheCastleHub.")
+        }
+        let out = try run("/bin/bash", [script, source], cwd: ((script as NSString).deletingLastPathComponent as NSString).deletingLastPathComponent)
+        return (notes + [out]).joined(separator: "\n")
+    }
+
     static func openURL(_ string: String) {
         guard let url = URL(string: string) else { return }
         NSWorkspace.shared.open(url)
@@ -81,6 +262,33 @@ enum ProjectActions {
             throw ProjectActionError.commandFailed(text.isEmpty ? "Comando falló (\(p.terminationStatus))" : text)
         }
         return text
+    }
+
+    static func millenniumPayloadIsCompleteForInstall() -> Bool { millenniumPayloadIsComplete() }
+
+    private static func millenniumPayloadIsComplete() -> Bool {
+        guard let root = millenniumPayloadRoot else { return false }
+        let fm = FileManager.default
+        let runtime = ["steam_osx", "libmillennium_bootstrap.dylib", "libmillennium.dylib", "libmillennium_hhx64.dylib", "libmillennium_child_hook.dylib", "libmillennium_luavm_x86"]
+        let assets = ["millennium-frontend.js", "loader/millennium.js"]
+        let chunks = (try? fm.contentsOfDirectory(atPath: root + "/Assets/loader/chunks")) ?? []
+        #if arch(x86_64)
+        let expectedArchitecture = "x86_64"
+        #elseif arch(arm64)
+        let expectedArchitecture = "arm64"
+        #else
+        let expectedArchitecture = "unsupported"
+        #endif
+        let payloadArchitecture = (try? String(contentsOfFile: root + "/Architecture", encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasFrameworks = (try? fm.contentsOfDirectory(atPath: root + "/Runtime/Frameworks").isEmpty) == false
+        return millenniumPayloadVersion != nil
+            && payloadArchitecture == expectedArchitecture
+            && runtime.allSatisfy { fm.isReadableFile(atPath: root + "/Runtime/" + $0) }
+            && hasFrameworks
+            && assets.allSatisfy { fm.isReadableFile(atPath: root + "/Assets/" + $0) }
+            && fm.isReadableFile(atPath: root + "/SteamMillennium-Info.plist")
+            && fm.isReadableFile(atPath: root + "/AppIcon.icns")
+            && chunks.contains(where: { $0.hasPrefix("chunk-") && $0.hasSuffix(".js") })
     }
 
     static func install(_ project: HubProject, settings: HubSettings) throws -> String {
@@ -155,143 +363,391 @@ enum ProjectActions {
 
     private static func millennialHealth(_ project: HubProject) -> ProjectHealth {
         let fm = FileManager.default
-        let home = NSHomeDirectory()
-        let steam = home + "/Library/Application Support/Steam"
-        let steamApp = "/Applications/Steam.app"
-        let millennium = home + "/Library/Application Support/Millennium"
         var details: [String] = []
-        var ok = true
-
-        let steamExists = fm.fileExists(atPath: steamApp) || fm.fileExists(atPath: steam)
-        details.append("Steam: \(steamExists ? "detectado" : "no detectado")")
-        if !steamExists { ok = false }
-
-        let patchPath = project.localPath
-        details.append("Patch fuente: \(patchPath ?? "no instalado")")
-        if patchPath == nil { ok = false }
-
-        // señales típicas de instalación de Millennium/macOS
-        let signals = [
-            steam + "/millennium",
-            millennium,
-            steam + "/Steam.AppBundle/Steam/Contents/MacOS/millennium",
-            "/usr/local/lib/millennium",
-        ]
-        let found = signals.filter { fm.fileExists(atPath: $0) }
-        if found.isEmpty {
-            details.append("Parche aplicado en Steam: NO (por eso no aparece en Steam)")
-            details.append("Acción: pulsa 'Parchear Steam' (instala/actualiza la fuente primero). Cierra Steam antes.")
-            ok = false
-        } else {
-            details.append("Instalación en Steam: detectada")
-            details.append(contentsOf: found.map { "· \($0)" })
+        let steamExists = fm.fileExists(atPath: steamAppPath)
+        details.append("Steam.app: \(steamExists ? "detectado" : "no detectado")")
+        let backupExists = fm.fileExists(atPath: steamBackupPath) && ((try? fm.attributesOfItem(atPath: steamBackupPath)[.size] as? NSNumber)?.intValue ?? 0) > 0
+        details.append("Backup del ejecutable activo: \(backupExists ? steamBackupPath : "no creado")")
+        details.append("Backup completo de Steam.app: \(fm.fileExists(atPath: steamAppBundleBackupPath) ? steamAppBundleBackupPath : "no creado")")
+        details.append("Runtime Millennium: \(millenniumRuntimeIsComplete() ? "completo" : "incompleto")")
+        let installedVersion = installedMillenniumVersion() ?? "desconocida"
+        let remoteVersion = MillenniumRemote.latestKnownVersion ?? "sin comprobar"
+        details.append("Versión instalada: \(installedVersion)")
+        details.append("Última versión en GitHub: \(remoteVersion)")
+        let state = millenniumInstallState()
+        let patched = state == .installed || state == .updateAvailable
+        switch state {
+        case .absent: details.append("Millennium: no instalado")
+        case .installed: details.append("Millennium: instalado y verificado")
+        case .updateAvailable:
+            details.append("Millennium: hay una actualización disponible (GitHub/payload).")
+        case .needsRepair:
+            details.append("Millennium: instalación incompleta o dañada; requiere corrección")
+            details.append(contentsOf: millenniumInstallProblems().map { "Comprobación: \($0)" })
         }
-
-        if let patchPath {
-            let buildSh = (patchPath as NSString).appendingPathComponent("scripts/macos/build_macos.sh")
+        details.append("Steam activo: \(steamExecutablePath)")
+        details.append("Icono/lanzador: \(steamLauncherPath)")
+        details.append("Runtime incluido en el Hub: \(millenniumPayloadIsComplete() ? (millenniumPayloadVersion ?? "sí") : "incompleto")")
+        if let patchPath = project.localPath {
+            details.append("Fuente local: \(patchPath)")
             let installSh = (patchPath as NSString).appendingPathComponent("scripts/macos/install_macos.sh")
-            details.append("build_macos.sh: \(fm.fileExists(atPath: buildSh) ? "sí" : "no")")
             details.append("install_macos.sh: \(fm.fileExists(atPath: installSh) ? "sí" : "no")")
-        }
-
-        details.append("Nota: clonar la fuente NO aplica el parche. En macOS puede requerir port/validación real (Intel/Silicon).")
-        return ProjectHealth(summary: ok ? "Detectado en Steam" : "No aplicado a Steam", ok: ok, details: details)
-    }
-
-    static func patchSteam(_ project: HubProject) throws -> String {
-        guard let path = project.localPath else { throw ProjectActionError.noLocalPath }
-        let script = (path as NSString).appendingPathComponent("scripts/macos/install_macos.sh")
-        guard FileManager.default.fileExists(atPath: script) else {
-            throw ProjectActionError.commandFailed("No existe scripts/macos/install_macos.sh en \(path)")
-        }
-
-        var log = ""
-        // 0) Backup del Steam original (hub) antes de tocar nada.
-        let steamApp = "/Applications/Steam.app"
-        let steamBin = steamApp + "/Contents/MacOS/steam_osx"
-        let backupRoot = NSHomeDirectory() + "/Library/Application Support/TheCastleHub/Backups/Steam"
-        let backupBin = backupRoot + "/steam_osx.original"
-        let fm = FileManager.default
-        if fm.fileExists(atPath: steamBin) {
-            try? fm.createDirectory(atPath: backupRoot, withIntermediateDirectories: true)
-            if !fm.fileExists(atPath: backupBin) {
-                do {
-                    try fm.copyItem(atPath: steamBin, toPath: backupBin)
-                    log += "Backup Steam original (hub): \(backupBin)\n"
-                } catch {
-                    log += "AVISO: no se pudo crear backup del binario de Steam: \(error.localizedDescription)\n"
-                }
-            } else {
-                log += "Backup Steam original ya existía: \(backupBin)\n"
-            }
         } else {
-            log += "AVISO: no se encontró binario de Steam para backup en \(steamBin)\n"
+            details.append("Fuente local: no instalada")
         }
 
-        // 1) Cerrar Steam (pedido explícito del usuario)
-        _ = try? run("/usr/bin/osascript", ["-e", "tell application id \"com.valvesoftware.steam\" to quit"])
-        _ = try? run("/usr/bin/osascript", ["-e", "tell application \"Steam\" to quit"])
-        _ = try? run("/bin/sleep", ["2"])
-        _ = try? run("/usr/bin/pkill", ["-x", "steam_osx"])
-        _ = try? run("/usr/bin/pkill", ["-f", "Steam Helper"])
-        _ = try? run("/bin/sleep", ["1"])
-        log += "Steam cerrado (solicitado).\n"
+        details.append("El icono Steam abre Millennium; el bundle original completo se conserva en backup.")
+        let summary: String
+        switch state {
+        case .absent: summary = "Millennium sin instalar"
+        case .installed: summary = "Millennium instalado"
+        case .updateAvailable: summary = "Actualización de Millennium disponible"
+        case .needsRepair: summary = "Millennium necesita corrección"
+        }
+        return ProjectHealth(summary: summary,
+                             ok: steamExists && state != .needsRepair && (patched || millenniumPayloadIsComplete()),
+                             details: details,
+                             patched: patched)
+    }
 
-        func launchSteam() {
-            let candidates = [
-                "/Applications/Steam.app",
-                "/Applications/Steam Millennium.app",
-                NSHomeDirectory() + "/Applications/Steam Millennium.app"
-            ]
-            if let app = candidates.first(where: { FileManager.default.fileExists(atPath: $0) }) {
-                _ = try? run("/usr/bin/open", ["-a", app])
-                log += "\nSteam iniciado: \(app)"
-            } else {
-                log += "\nNo se encontró app de Steam para iniciar."
+    private static func millenniumRuntimeIsComplete() -> Bool {
+        let fm = FileManager.default
+        let root = millenniumRuntimeRoot + "/current"
+        let executables = ["steam_osx", "libmillennium_bootstrap.dylib", "libmillennium.dylib", "libmillennium_hhx64.dylib", "libmillennium_child_hook.dylib", "libmillennium_luavm_x86"]
+        guard executables.allSatisfy({ fm.isReadableFile(atPath: root + "/" + $0) }),
+              fm.isExecutableFile(atPath: root + "/steam_osx"),
+              fm.isExecutableFile(atPath: root + "/libmillennium_luavm_x86"),
+              fm.isReadableFile(atPath: root + "/millennium-assets/millennium-frontend.js"),
+              fm.isReadableFile(atPath: root + "/millennium-assets/loader/millennium.js"),
+              fm.fileExists(atPath: root + "/Frameworks") else { return false }
+        return (try? fm.contentsOfDirectory(atPath: root + "/Frameworks").isEmpty) == false
+    }
+
+    private static func steamBundleBackupIsValid() -> Bool {
+        let backup = steamAppBundleBackupPath
+        return FileManager.default.isExecutableFile(atPath: backup + "/Contents/MacOS/steam_osx")
+            && Bundle(url: URL(fileURLWithPath: backup, isDirectory: true))?.bundleIdentifier == "com.valvesoftware.steam"
+    }
+
+    static func millenniumInstallState() -> MillenniumInstallState {
+        let fm = FileManager.default
+        let sidecars = ["libmillennium_bootstrap.dylib", "libmillennium.dylib", "libmillennium_hhx64.dylib", "libmillennium_child_hook.dylib"]
+        let assets = steamAppPath + "/Contents/Resources/millennium-assets"
+        let bundleID = Bundle(url: URL(fileURLWithPath: steamAppPath, isDirectory: true))?.bundleIdentifier
+        let hasArtifacts = sidecars.contains { fm.fileExists(atPath: steamAppPath + "/Contents/MacOS/" + $0) }
+            || fm.fileExists(atPath: assets)
+            || fm.fileExists(atPath: millenniumAppPath)
+            || fm.fileExists(atPath: millenniumRuntimeRoot + "/current")
+            || ((try? fm.contentsOfDirectory(atPath: HubSettings.supportDir + "/Staging")) ?? []).contains(where: { $0 == "Steam.app" || ($0.hasPrefix("Steam-") && $0.hasSuffix(".app")) })
+            || fm.fileExists(atPath: steamAppPath + ".millennium-original")
+            || fm.fileExists(atPath: steamAppPath + ".restoring")
+            || fm.fileExists(atPath: steamAppPath + ".rollback")
+            || bundleID == "com.steamhomebrew.millennium.wrapper"
+        if !hasArtifacts && bundleID == "com.valvesoftware.steam" { return .absent }
+        guard millenniumInstallProblems().isEmpty else { return .needsRepair }
+
+        let installedVersion = installedMillenniumVersion() ?? ""
+        let payloadVersion = millenniumPayloadVersion ?? ""
+        let remoteVersion = MillenniumRemote.latestKnownVersion ?? ""
+
+        // Update available if we have a newer payload than what's installed.
+        if !payloadVersion.isEmpty, !installedVersion.isEmpty, installedVersion != payloadVersion {
+            // If payload is newer than installed, offer update. If payload is same/older but different, still allow repair/update path.
+            if isNewerVersion(payloadVersion, than: installedVersion) || normalizeVersionToken(payloadVersion) != normalizeVersionToken(installedVersion) {
+                return .updateAvailable
             }
         }
 
-        // 2) Aplicar parche/instalación (modo overlap sobre Steam.app, con backup)
-        do {
-            let out = try run("/bin/bash", [script], cwd: path)
-            log += out
-            launchSteam()
-            return log
-        } catch {
-            log += "\nError al parchear: \(error.localizedDescription)"
-            launchSteam()
-            throw ProjectActionError.commandFailed(log)
+        // Also offer update when GitHub has a newer release than the installed version,
+        // even if local payload metadata is stale/missing.
+        if !remoteVersion.isEmpty, !installedVersion.isEmpty, isNewerVersion(remoteVersion, than: installedVersion) {
+            return .updateAvailable
+        }
+
+        // If we know remote and installed looks older/different from remote tag but payload is missing, still show update.
+        if !remoteVersion.isEmpty, !installedVersion.isEmpty, normalizeVersionToken(installedVersion) != normalizeVersionToken(remoteVersion),
+           isNewerVersion(remoteVersion, than: installedVersion) {
+            return .updateAvailable
+        }
+
+        // Fallback to previous behavior.
+        if !payloadVersion.isEmpty { return installedVersion == payloadVersion ? .installed : .updateAvailable }
+        if !remoteVersion.isEmpty && !installedVersion.isEmpty {
+            return normalizeVersionToken(installedVersion) == normalizeVersionToken(remoteVersion) ? .installed : .updateAvailable
+        }
+        return .installed
+    }
+
+    private static func millenniumInstallProblems() -> [String] {
+        let fm = FileManager.default
+        var problems: [String] = []
+        let root = millenniumRuntimeRoot + "/current"
+        let assets = steamAppPath + "/Contents/Resources/millennium-assets"
+        let bundleInfo = NSDictionary(contentsOfFile: steamAppPath + "/Contents/Info.plist") as? [String: Any] ?? [:]
+        if bundleInfo["CFBundleIdentifier"] as? String != "com.valvesoftware.steam" { problems.append("Bundle ID no es Steam") }
+        let bundleVersion = bundleInfo["MillenniumPayloadVersion"] as? String ?? ""
+        if bundleVersion.isEmpty {
+            problems.append("la versión de Millennium no está marcada en Info.plist")
+        }
+        let runtimeVersionPath = root + "/Version"
+        if let runtimeVersion = try? String(contentsOfFile: runtimeVersionPath, encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !runtimeVersion.isEmpty, !bundleVersion.isEmpty, runtimeVersion != bundleVersion {
+            problems.append("la versión del runtime no coincide con la del bundle")
+        }
+        if bundleInfo["CFBundleExecutable"] as? String != "steam_osx" { problems.append("falta el ejecutable principal") }
+        if !fm.isExecutableFile(atPath: steamLauncherPath) || (try? fm.destinationOfSymbolicLink(atPath: steamLauncherPath)) != nil {
+            problems.append("el lanzador de Steam no es un ejecutable incluido en el bundle")
+        }
+        if !steamBundleBackupIsValid() { problems.append("falta el backup completo válido de Steam.app") }
+        if !millenniumRuntimeIsComplete() { problems.append("runtime o dependencias incompletos") }
+        for name in ["libmillennium_bootstrap.dylib", "libmillennium.dylib", "libmillennium_hhx64.dylib", "libmillennium_child_hook.dylib"] {
+            if !fm.isReadableFile(atPath: steamAppPath + "/Contents/MacOS/" + name) { problems.append("falta \(name) en Steam.app") }
+        }
+        if !fm.isReadableFile(atPath: assets + "/millennium-frontend.js") { problems.append("falta el frontend") }
+        if !fm.isReadableFile(atPath: assets + "/loader/millennium.js") { problems.append("falta el loader") }
+        if (try? fm.contentsOfDirectory(atPath: assets + "/loader/chunks").contains(where: { $0.hasPrefix("chunk-") && $0.hasSuffix(".js") })) != true {
+            problems.append("faltan los chunks del loader")
+        }
+        if !fm.isReadableFile(atPath: steamAppPath + "/Contents/Resources/Steam.icns") { problems.append("falta el icono Steam") }
+        if !fm.isExecutableFile(atPath: root + "/libmillennium_luavm_x86") { problems.append("falta el host Lua de Millennium") }
+        let tempOriginal = steamAppPath + ".millennium-original"
+        if fm.fileExists(atPath: tempOriginal) { problems.append("hay un intercambio temporal anterior pendiente") }
+        return problems
+    }
+
+    static func isMillenniumPatched() -> Bool {
+        let state = millenniumInstallState()
+        return state == .installed || state == .updateAvailable
+    }
+
+    private static var steamBackupIsValid: Bool {
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: steamBackupPath),
+              let size = attributes[.size] as? NSNumber else { return false }
+        return size.intValue > 0
+    }
+
+    private static func createSteamBackup() throws {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: steamAppPath), fm.fileExists(atPath: steamExecutablePath) else {
+            throw ProjectActionError.commandFailed("No se encontró el ejecutable original en \(steamExecutablePath)")
+        }
+        let source = try Data(contentsOf: URL(fileURLWithPath: steamExecutablePath))
+        guard !source.isEmpty else { throw ProjectActionError.commandFailed("El ejecutable de Steam está vacío; no se instaló Millennium.") }
+        try fm.createDirectory(atPath: steamBackupRoot, withIntermediateDirectories: true)
+        try source.write(to: URL(fileURLWithPath: steamBackupPath), options: .atomic)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: steamBackupPath)
+        let saved = try Data(contentsOf: URL(fileURLWithPath: steamBackupPath))
+        guard saved == source else { throw ProjectActionError.commandFailed("No se pudo verificar el backup de Steam; no se parcheó.") }
+    }
+
+    private static func createSteamAppBackup() throws {
+        guard FileManager.default.isExecutableFile(atPath: steamLauncherPath) else {
+            throw ProjectActionError.commandFailed("No se encontró el bundle original /Applications/Steam.app.")
+        }
+        if FileManager.default.fileExists(atPath: steamAppBundleBackupPath) {
+            guard FileManager.default.isExecutableFile(atPath: steamAppBundleBackupPath + "/Contents/MacOS/steam_osx"),
+                  Bundle(url: URL(fileURLWithPath: steamAppBundleBackupPath, isDirectory: true))?.bundleIdentifier == "com.valvesoftware.steam" else {
+                throw ProjectActionError.commandFailed("El backup completo de Steam.app está incompleto o no es de Valve; no lo sobrescribí.")
+            }
+            return
+        }
+        try FileManager.default.createDirectory(atPath: steamBackupRoot, withIntermediateDirectories: true)
+        _ = try runAsAdministrator("/usr/bin/ditto \(shellQuote(steamAppPath)) \(shellQuote(steamAppBundleBackupPath))")
+        guard FileManager.default.isExecutableFile(atPath: steamAppBundleBackupPath + "/Contents/MacOS/steam_osx"),
+              Bundle(url: URL(fileURLWithPath: steamAppBundleBackupPath, isDirectory: true))?.bundleIdentifier == "com.valvesoftware.steam" else {
+            try? FileManager.default.removeItem(atPath: steamAppBundleBackupPath)
+            throw ProjectActionError.commandFailed("No se pudo verificar el backup completo de Steam.app.")
         }
     }
 
-    static func restoreSteamOriginal() throws -> String {
-        let steamApp = "/Applications/Steam.app"
-        let steamBin = steamApp + "/Contents/MacOS/steam_osx"
-        let backupRoot = NSHomeDirectory() + "/Library/Application Support/TheCastleHub/Backups/Steam"
-        let backupBin = backupRoot + "/steam_osx.original"
-        let fm = FileManager.default
-        guard fm.fileExists(atPath: backupBin) else {
-            throw ProjectActionError.commandFailed("No hay backup del Steam original en \(backupBin)")
+    private static func steamIsRunning() -> Bool {
+        for arguments in [["-x", "steam_osx"], ["-f", "/Steam Helper"]] {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
+            process.arguments = arguments
+            process.standardOutput = Pipe()
+            process.standardError = Pipe()
+            do { try process.run(); process.waitUntilExit() } catch { continue }
+            if process.terminationStatus == 0 { return true }
         }
-        _ = try? run("/usr/bin/osascript", ["-e", "tell application id \"com.valvesoftware.steam\" to quit"])
+        return false
+    }
+
+    private static func closeSteam() throws {
         _ = try? run("/usr/bin/osascript", ["-e", "tell application \"Steam\" to quit"])
-        _ = try? run("/bin/sleep", ["2"])
-        _ = try? run("/usr/bin/pkill", ["-x", "steam_osx"])
-        _ = try? run("/usr/bin/pkill", ["-f", "Steam Helper"])
-        _ = try? run("/bin/sleep", ["1"])
-        if fm.fileExists(atPath: steamBin) { try? fm.removeItem(atPath: steamBin) }
-        try fm.copyItem(atPath: backupBin, toPath: steamBin)
-        _ = try? run("/bin/chmod", ["+x", steamBin])
-        // limpiar symlinks millennium dentro de Steam.app
-        let macosDir = steamApp + "/Contents/MacOS"
-        for name in ["libmillennium.dylib","libmillennium_hhx64.dylib","libmillennium_child_hook.dylib","libmillennium_bootstrap.dylib"] {
-            let p = macosDir + "/" + name
-            if (try? fm.destinationOfSymbolicLink(atPath: p)) != nil || fm.fileExists(atPath: p) {
-                // remove only symlinks or known artifacts
-                if (try? fm.destinationOfSymbolicLink(atPath: p)) != nil { try? fm.removeItem(atPath: p) }
-            }
+        for _ in 0..<20 {
+            if !steamIsRunning() { return }
+            Thread.sleep(forTimeInterval: 0.5)
         }
-        _ = try? run("/usr/bin/open", ["-a", steamApp])
-        return "Steam original restaurado desde backup y abierto.\nBackup: \(backupBin)"
+        throw ProjectActionError.commandFailed("Steam sigue abierto. Ciérralo y vuelve a pulsar el botón; no se forzó el cierre.")
+    }
+
+    private static func appleScriptString(_ value: String) -> String {
+        "\"" + value.replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"") + "\""
+    }
+
+    private static func runAsAdministrator(_ command: String) throws -> String {
+        let script = "do shell script \(appleScriptString(command)) with administrator privileges"
+        return try run("/usr/bin/osascript", ["-e", script])
+    }
+
+    private static func launchSteam() throws {
+        guard FileManager.default.fileExists(atPath: steamAppPath) else { return }
+        _ = try run("/usr/bin/open", ["-a", steamAppPath])
+    }
+
+    private static func launchMillennium() throws {
+        guard FileManager.default.fileExists(atPath: millenniumAppPath) else {
+            throw ProjectActionError.commandFailed("No se encontró el lanzador en \(millenniumAppPath)")
+        }
+        _ = try run("/usr/bin/open", ["-a", millenniumAppPath])
+    }
+
+    private static func installBundledRuntime() throws -> String {
+        guard millenniumPayloadIsComplete(), let payload = millenniumPayloadRoot,
+              let version = millenniumPayloadVersion else {
+            throw ProjectActionError.commandFailed("Esta copia de TheCastleHub no incluye el runtime completo de Millennium. Reinstala el Hub empaquetado con Millennium.")
+        }
+        let fm = FileManager.default
+        let root = millenniumRuntimeRoot
+        let destination = root + "/" + version
+        let staging = root + "/.installing-" + UUID().uuidString
+        try fm.createDirectory(atPath: root, withIntermediateDirectories: true)
+        try fm.createDirectory(atPath: staging, withIntermediateDirectories: true)
+        do {
+            let runtimeFiles = try fm.contentsOfDirectory(atPath: payload + "/Runtime")
+            for name in runtimeFiles {
+                try fm.copyItem(atPath: payload + "/Runtime/" + name, toPath: staging + "/" + name)
+            }
+            try fm.copyItem(atPath: payload + "/Assets", toPath: staging + "/millennium-assets")
+            for name in ["Version", "Architecture"] {
+                try fm.copyItem(atPath: payload + "/" + name, toPath: staging + "/" + name)
+            }
+            for name in ["steam_osx", "libmillennium_bootstrap.dylib", "libmillennium.dylib", "libmillennium_hhx64.dylib", "libmillennium_child_hook.dylib", "libmillennium_luavm_x86"] {
+                try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: staging + "/" + name)
+            }
+            if fm.fileExists(atPath: destination) { try fm.removeItem(atPath: destination) }
+            try fm.moveItem(atPath: staging, toPath: destination)
+            let current = root + "/current"
+            if fm.fileExists(atPath: current) || (try? fm.destinationOfSymbolicLink(atPath: current)) != nil {
+                try fm.removeItem(atPath: current)
+            }
+            try fm.createSymbolicLink(atPath: current, withDestinationPath: destination)
+            return destination
+        } catch {
+            try? fm.removeItem(atPath: staging)
+            throw error
+        }
+    }
+
+    private static func installMillenniumIntoSteamApp() throws {
+        guard let payload = millenniumPayloadRoot else {
+            throw ProjectActionError.commandFailed("No se encuentra el payload de Millennium dentro del Hub.")
+        }
+        let fm = FileManager.default
+        let stagingRoot = HubSettings.supportDir + "/Staging"
+        let previousStaging = ((try? fm.contentsOfDirectory(atPath: stagingRoot)) ?? [])
+            .filter { $0 == "Steam.app" || ($0.hasPrefix("Steam-") && $0.hasSuffix(".app")) }
+        for item in previousStaging {
+            _ = try runAsAdministrator("/bin/rm -rf \(shellQuote(stagingRoot + "/" + item))")
+        }
+        let stagedApp = fm.temporaryDirectory
+            .appendingPathComponent("TheCastleHub-Steam-\(UUID().uuidString).app", isDirectory: true).path
+        defer { try? fm.removeItem(atPath: stagedApp) }
+        let macOS = stagedApp + "/Contents/MacOS"
+        let resources = stagedApp + "/Contents/Resources"
+        try fm.createDirectory(atPath: macOS, withIntermediateDirectories: true)
+        try fm.createDirectory(atPath: resources, withIntermediateDirectories: true)
+        for name in ["steam_osx", "libmillennium_bootstrap.dylib", "libmillennium.dylib", "libmillennium_hhx64.dylib", "libmillennium_child_hook.dylib", "libmillennium_luavm_x86"] {
+            try fm.copyItem(atPath: millenniumRuntimeRoot + "/current/" + name, toPath: macOS + "/" + name)
+            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: macOS + "/" + name)
+        }
+        try fm.copyItem(atPath: millenniumRuntimeRoot + "/current/Frameworks", toPath: macOS + "/Frameworks")
+        try fm.copyItem(atPath: millenniumRuntimeRoot + "/current/millennium-assets", toPath: resources + "/millennium-assets")
+        try fm.copyItem(atPath: steamAppBundleBackupPath + "/Contents/Resources/Steam.icns", toPath: resources + "/Steam.icns")
+        guard var info = NSDictionary(contentsOfFile: payload + "/SteamMillennium-Info.plist") as? [String: Any] else {
+            throw ProjectActionError.commandFailed("No se pudo leer el Info.plist del payload Millennium.")
+        }
+        info["CFBundleIdentifier"] = "com.valvesoftware.steam"
+        info["CFBundleName"] = "Steam"
+        info["CFBundleDisplayName"] = "Steam"
+        info["CFBundleIconFile"] = "Steam.icns"
+        info["CFBundleExecutable"] = "steam_osx"
+        info["MillenniumPayloadVersion"] = millenniumPayloadVersion ?? "unknown"
+        guard (info as NSDictionary).write(toFile: stagedApp + "/Contents/Info.plist", atomically: true) else {
+            throw ProjectActionError.commandFailed("No se pudo preparar el Info.plist de Steam.")
+        }
+        _ = try run("/usr/bin/codesign", ["--force", "--deep", "--sign", "-", stagedApp])
+        let tempOriginal = steamAppPath + ".millennium-original"
+        let install = "/bin/rm -rf \(shellQuote(tempOriginal)) && /bin/mv \(shellQuote(steamAppPath)) \(shellQuote(tempOriginal)) && /usr/bin/ditto \(shellQuote(stagedApp)) \(shellQuote(steamAppPath)) && /bin/rm -rf \(shellQuote(tempOriginal)) && /bin/rm -rf \(shellQuote(stagedApp))"
+        _ = try runAsAdministrator(install)
+        let problems = millenniumInstallProblems()
+        guard problems.isEmpty else {
+            throw ProjectActionError.commandFailed("El bundle de Steam no quedó integrado con Millennium: " + problems.joined(separator: "; "))
+        }
+        if Bundle(url: URL(fileURLWithPath: millenniumAppPath, isDirectory: true))?.bundleIdentifier == "com.steamhomebrew.millennium.wrapper" {
+            _ = try runAsAdministrator("/bin/rm -rf \(shellQuote(millenniumAppPath))")
+        }
+    }
+
+    private static func removeMillenniumWrapper(using project: HubProject) throws {
+        guard steamBackupIsValid,
+              FileManager.default.isExecutableFile(atPath: steamAppBundleBackupPath + "/Contents/MacOS/steam_osx") else {
+            throw ProjectActionError.commandFailed("No se encuentra el backup completo verificado de Steam.app; no se puede restaurar.")
+        }
+        let temp = steamAppPath + ".restoring"
+        let command = "/bin/rm -rf \(shellQuote(temp)) && /usr/bin/ditto \(shellQuote(steamAppBundleBackupPath)) \(shellQuote(temp)) && /bin/rm -rf \(shellQuote(steamAppPath)) && /bin/mv \(shellQuote(temp)) \(shellQuote(steamAppPath)) && /bin/rm -rf \(shellQuote(millenniumAppPath))"
+        _ = try runAsAdministrator(command)
+        let fm = FileManager.default
+        if fm.fileExists(atPath: millenniumRuntimeRoot + "/current") || (try? fm.destinationOfSymbolicLink(atPath: millenniumRuntimeRoot + "/current")) != nil {
+            try fm.removeItem(atPath: millenniumRuntimeRoot + "/current")
+        }
+        if fm.fileExists(atPath: millenniumRuntimeRoot) { try fm.removeItem(atPath: millenniumRuntimeRoot) }
+        guard !isMillenniumPatched() else { throw ProjectActionError.commandFailed("El lanzador Millennium sigue instalado.") }
+    }
+
+    static func patchSteam(_ project: HubProject, launchAfter: Bool = true) throws -> String {
+        let state = millenniumInstallState()
+        guard state != .installed else {
+            throw ProjectActionError.commandFailed("Millennium ya está instalado. Usa Quitar Millennium para volver al Steam normal.")
+        }
+        // Allow update flow when remote is newer even if payload wasn't rebuilt yet; caller should package first.
+        guard millenniumPayloadIsComplete() || state == .updateAvailable else {
+            throw ProjectActionError.commandFailed("El paquete de TheCastleHub no contiene el runtime de Millennium. Hace falta reconstruir y distribuir el Hub con Resources/Millennium incluido.")
+        }
+        try closeSteam()
+        do {
+            try createSteamBackup()
+            try createSteamAppBackup()
+            _ = try installBundledRuntime()
+            try installMillenniumIntoSteamApp()
+            if launchAfter { try launchSteam() }
+            return "Millennium \(millenniumPayloadVersion ?? "") integrado en el icono normal de Steam.\nBackup completo verificado: \(steamAppBundleBackupPath)\nAl quitarlo se restaura Steam.app."
+        } catch {
+            if FileManager.default.fileExists(atPath: steamAppBundleBackupPath) {
+                let temp = steamAppPath + ".rollback"
+                _ = try? runAsAdministrator("/bin/rm -rf \(shellQuote(temp)) \(shellQuote(steamAppPath)) && /usr/bin/ditto \(shellQuote(steamAppBundleBackupPath)) \(shellQuote(temp)) && /bin/mv \(shellQuote(temp)) \(shellQuote(steamAppPath))")
+            }
+            if Bundle(url: URL(fileURLWithPath: millenniumAppPath, isDirectory: true))?.bundleIdentifier == "com.steamhomebrew.millennium.wrapper" {
+                _ = try? runAsAdministrator("/bin/rm -rf \(shellQuote(millenniumAppPath))")
+            }
+            if launchAfter { try? launchSteam() }
+            throw error
+        }
+    }
+
+    static func restoreSteamOriginal(_ project: HubProject) throws -> String {
+        try closeSteam()
+        do {
+            try removeMillenniumWrapper(using: project)
+            try launchSteam()
+            let backup = steamBackupIsValid ? steamBackupPath : "no disponible"
+            return "Millennium quitado y Steam normal abierto. Steam nunca se modificó.\nBackup de seguridad: \(backup)"
+        } catch {
+            try? launchSteam()
+            throw error
+        }
     }
 }

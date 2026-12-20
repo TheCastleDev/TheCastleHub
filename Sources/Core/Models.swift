@@ -24,8 +24,9 @@ struct HubProject: Codable, Identifiable, Hashable {
     let stargazersCount: Int
 
     var localPath: String? = nil
+    var applicationPath: String? = nil
     var kind: ProjectKind = .normal
-    /// Para proyectos gestionados fuera del flujo GitHub (ej. Millennial)
+    /// Para proyectos gestionados fuera del flujo GitHub (ej. Millennium)
     var cloneURL: String? = nil
     var managedInstallPath: String? = nil
     var category: ProjectCategory = .gaming

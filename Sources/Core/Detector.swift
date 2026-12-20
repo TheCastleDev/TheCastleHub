@@ -9,6 +9,7 @@ enum Detector {
             } else {
                 copy.localPath = GitHubProjects.resolveLocalPath(for: p, roots: roots)
             }
+            copy.applicationPath = installedApplicationPath(for: p.name)
             return copy
         }
     }
@@ -32,23 +33,47 @@ enum Detector {
             case "TheCastleHub": desc = "Hub de proyectos de TheCastleDev."
             default: desc = "Proyecto de TheCastleDev."
             }
+            let installedApp = installedApplicationPath(for: name)
             out.append(HubProject(name: name, fullName: "TheCastleDev/\(name)", description: desc,
                                   htmlURL: "https://github.com/TheCastleDev/\(name)", homepage: nil,
                                   language: "Swift", topics: ["gaming", "macos"],
-                                  updatedAt: nil, isPrivate: false, stargazersCount: 0, localPath: local))
+                                  updatedAt: nil, isPrivate: false, stargazersCount: 0, localPath: local,
+                                  applicationPath: installedApp))
         }
         return out
     }
 
+
+    private static func installedApplicationPath(for projectName: String) -> String? {
+        let fm = FileManager.default
+        let apps = URL(fileURLWithPath: "/Applications", isDirectory: true)
+        let aliases: [String: [String]] = [
+            "macprot": ["MacProt Manager.app", "MacProt.app"],
+            "thecastlehub": ["TheCastleHub.app", "TheCastlesGamingHub.app"],
+            "thecastlehud": ["TheCastleHUD.app"],
+            "blender-nvmtl": ["BlenderNVMTL Manager.app", "BlenderNVMTL.app"]
+        ]
+        let key = projectName.lowercased()
+        let candidates = aliases[key] ?? [projectName + ".app"]
+        for candidate in candidates {
+            let path = apps.appendingPathComponent(candidate, isDirectory: true).path
+            var isDirectory: ObjCBool = false
+            if fm.fileExists(atPath: path, isDirectory: &isDirectory), isDirectory.boolValue {
+                return path
+            }
+        }
+        return nil
+    }
+
     static func extraProjects() -> [HubProject] {
-        // Millennial: gestionado como parche/fuente (no es repo gaming de TheCastleDev).
+        // Millennium: gestionado como parche/fuente (no es repo gaming de TheCastleDev).
         let managed = NSHomeDirectory() + "/MacProt/Sources/Millennium"
         return [
             HubProject(
-                name: "Millennial",
-                fullName: "SteamHomebrew/Millennium",
-                description: "Patcher/plugin framework para el cliente Steam. Se gestiona aquí como parche (instalar/actualizar/quitar) y checkeo de salud; requiere port/validación macOS.",
-                htmlURL: "https://github.com/shdwmtr/millennium",
+                name: "Millennium",
+                fullName: "SteamClientHomebrew/Millennium",
+                description: "Framework de Steam Client Homebrew para temas y plugins. El hub gestiona el checkout local de Millennium en MacProt y su build macOS Intel.",
+                htmlURL: "https://github.com/SteamClientHomebrew/Millennium",
                 homepage: "https://steambrew.app",
                 language: "C++",
                 topics: ["steam", "patch", "macos", "plugins"],
@@ -57,7 +82,7 @@ enum Detector {
                 stargazersCount: 0,
                 localPath: nil,
                 kind: .steamPatch,
-                cloneURL: "https://github.com/shdwmtr/millennium.git",
+                cloneURL: "https://github.com/SteamClientHomebrew/Millennium.git",
                 managedInstallPath: managed,
                 category: .gaming
             )

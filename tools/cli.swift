@@ -10,6 +10,7 @@ func usage() {
       thecastlehub refresh
       thecastlehub open <name>
       thecastlehub clone <name>
+      thecastlehub millennium-repair [--no-launch]
     """)
 }
 
@@ -19,7 +20,8 @@ func loadProjects() -> [HubProject] {
     let s = loadSettings()
     let cached = GitHubProjects.loadCache()
     let base = cached.isEmpty ? Detector.knownLocalProjects(roots: s.localRoots) : cached
-    return Detector.resolveLocalPaths(for: base, roots: s.localRoots)
+    let all = Detector.merge(primary: base, extra: Detector.extraProjects())
+    return Detector.resolveLocalPaths(for: all, roots: s.localRoots)
 }
 
 @main
@@ -66,6 +68,17 @@ struct CastleHubCLI {
                 fputs("Proyecto no encontrado: \(name)\n", stderr); exit(2)
             }
             print("git clone \(ProjectActions.gitCloneURL(for: p))")
+        case "millennium-repair":
+            guard let project = loadProjects().first(where: { $0.kind == .steamPatch }) else {
+                fputs("No se encontró el proyecto Millennium.\n", stderr); exit(2)
+            }
+            let shouldLaunch = !args.contains("--no-launch")
+            do {
+                print(try ProjectActions.patchSteam(project, launchAfter: shouldLaunch))
+            } catch {
+                fputs("error: \(error.localizedDescription)\n", stderr)
+                exit(1)
+            }
         default:
             usage(); exit(2)
         }

@@ -39,6 +39,10 @@ final class HubModel: ObservableObject {
     @Published var updateAvailable: Set<String> = []
     @Published var health: [String: ProjectHealth] = [:]
 
+    // Self-update (TheCastleHub app)
+    @Published var hubUpdateState: HubUpdateState = .idle
+    @Published var hubLatestRelease: HubRelease? = nil
+
     init() {
         let cached = GitHubProjects.loadCache()
         let base = cached.isEmpty ? Detector.knownLocalProjects(roots: settings.localRoots) : cached
@@ -68,6 +72,7 @@ final class HubModel: ObservableObject {
         loading = true
         lastError = ""
         defer { loading = false }
+        await ProjectActions.refreshMillenniumLatestFromGitHub(force: true)
         do {
             let fetched = try await GitHubProjects.fetchGamingProjects(user: "TheCastleDev")
             var merged = fetched
@@ -196,9 +201,12 @@ final class HubModel: ObservableObject {
 
     func remove(_ project: HubProject) {
         guard !workingIDs.contains(project.id) else { return }
+        let restoreSteam = project.kind == .steamPatch && ProjectActions.isMillenniumPatched()
         let confirm = NSAlert()
         confirm.messageText = "Quitar \(project.name)"
-        confirm.informativeText = "Se moverá a la papelera la copia local:\n\(project.localPath ?? "-")\n\nNo se borra el repo remoto."
+        confirm.informativeText = restoreSteam
+            ? "Primero se restaurará Steam desde el backup y se quitarán los enlaces de Millennium. Después se moverá a la papelera la fuente local:\n\(project.localPath ?? "-")\n\nEl backup se conservará en:\n\(HubSettings.supportDir)/Backups/Steam/"
+            : "Se moverá a la papelera la copia local:\n\(project.localPath ?? "-")\n\nNo se borra el repo remoto."
         confirm.alertStyle = .warning
         confirm.addButton(withTitle: "Quitar")
         confirm.addButton(withTitle: "Cancelar")
@@ -209,7 +217,11 @@ final class HubModel: ObservableObject {
         let settingsCopy = settings
         Task {
             let res = await Task.detached(priority: .userInitiated) { () -> Result<Void, Error> in
-                do { try ProjectActions.removeLocal(project, settings: settingsCopy); return .success(()) }
+                do {
+                    if restoreSteam { _ = try ProjectActions.restoreSteamOriginal(project) }
+                    try ProjectActions.removeLocal(project, settings: settingsCopy)
+                    return .success(())
+                }
                 catch { return .failure(error) }
             }.value
             workingIDs.remove(project.id)
@@ -237,32 +249,74 @@ final class HubModel: ObservableObject {
         status = "Comando git clone copiado para \(project.name)."
     }
 
+    func isSteamPatched(_ project: HubProject) -> Bool {
+        ProjectActions.isMillenniumPatched()
+    }
+
+    func steamMillenniumState(_ project: HubProject) -> MillenniumInstallState {
+        ProjectActions.millenniumInstallState()
+    }
+
+    func refreshMillenniumRemote() {
+        Task {
+            await ProjectActions.refreshMillenniumLatestFromGitHub(force: true)
+            refreshLocalState()
+        }
+    }
+
     func patchSteam(_ project: HubProject) {
         guard !workingIDs.contains(project.id) else { return }
+        let installState = ProjectActions.millenniumInstallState()
+        if installState == .installed {
+            restoreSteamOriginal(project)
+            return
+        }
         let confirm = NSAlert()
-        confirm.messageText = "Parchear Steam con Millennial"
-        confirm.informativeText = "Esto hará backup del binario original de Steam (~/Library/Application Support/TheCastleHub/Backups/Steam/), cerrará Steam, aplicará Millennium sobre /Applications/Steam.app (modo overlap, conserva el bundle de Steam para Unity) y volverá a abrir Steam al terminar.\n\n¿Continuar?"
+        let repairing = installState == .needsRepair
+        let updating = installState == .updateAvailable
+        let latest = ProjectActions.latestMillenniumVersion
+        confirm.messageText = repairing ? "Corregir Millennium en Steam" : (updating ? "Actualizar Millennium para Steam" : "Instalar Millennium para Steam")
+        confirm.informativeText = repairing
+            ? "Se detectó una instalación incompleta o restos de una instalación anterior. Se reutilizará el backup verificado de Steam si ya existe; se limpiarán los archivos temporales y se reconstruirá el bundle de Millennium con el icono Steam."
+            : (updating
+                ? "Hay una versión nueva de Millennium disponible (GitHub: \(latest)). Se conservará el backup original de Steam y se intentará descargar/paquetear e instalar la actualización.\n\nSi no se puede regenerar el payload, se usará el payload incluido en el Hub."
+                : "Se descargará/actualizará la fuente de Millennium, se aplicará el parche macOS del Hub, se empaquetará el runtime y se instalará en Steam.\n\nSe guardará backup completo verificado de /Applications/Steam.app en:\n\(HubSettings.supportDir)/Backups/Steam/\nAl quitarlo se restaurará el bundle original.")
         confirm.alertStyle = .warning
-        confirm.addButton(withTitle: "Backup + Parchear + Iniciar")
+        confirm.addButton(withTitle: repairing ? "Corregir Millennium" : (updating ? "Actualizar Millennium" : "Descargar + Parchear + Instalar"))
         confirm.addButton(withTitle: "Cancelar")
         guard confirm.runModal() == .alertFirstButtonReturn else { return }
 
         workingIDs.insert(project.id)
-        status = "Aplicando parche Millennial a Steam..."
+        status = repairing ? "Corrigiendo Millennium..." : (updating ? "Actualizando Millennium..." : "Descargando/parcheando Millennium...")
         lastError = ""
         Task {
             let res = await Task.detached(priority: .userInitiated) { () -> Result<String, Error> in
-                do { return .success(try ProjectActions.patchSteam(project)) }
+                do {
+                    let packageLog: String
+                    do {
+                        packageLog = try ProjectActions.updateMillenniumPayloadFromSource()
+                    } catch {
+                        // Si ya hay payload completo, permitir instalarlo igualmente.
+                        if ProjectActions.millenniumPayloadIsCompleteForInstall() {
+                            packageLog = "Aviso: no se pudo regenerar el payload desde la fuente (\(error.localizedDescription)). Se usará el payload incluido."
+                        } else {
+                            throw error
+                        }
+                    }
+                    let installLog = try ProjectActions.patchSteam(project)
+                    let combined = [packageLog, installLog].filter { !$0.isEmpty }.joined(separator: "\n")
+                    return .success(combined)
+                }
                 catch { return .failure(error) }
             }.value
             workingIDs.remove(project.id)
             switch res {
             case .success(let out):
-                status = "Parche aplicado. \(out.suffix(200))"
+                status = "Millennium instalado. \(out.suffix(220))"
                 refreshLocalState()
             case .failure(let e):
                 lastError = e.localizedDescription
-                status = "Error al parchear Steam."
+                status = "Error instalando Millennium."
             }
             refreshLocalState()
         }
@@ -271,23 +325,23 @@ final class HubModel: ObservableObject {
     func restoreSteamOriginal(_ project: HubProject) {
         guard !workingIDs.contains(project.id) else { return }
         let confirm = NSAlert()
-        confirm.messageText = "Restaurar Steam original"
-        confirm.informativeText = "Esto cerrará Steam y restaurará el binario original desde el backup del hub. No borra el backup."
+        confirm.messageText = "Quitar Millennium de Steam"
+        confirm.informativeText = "Steam se cerrará y /Applications/Steam.app se restaurará completo desde el backup. Después se abrirá Steam normal. El backup se conservará en:\n\(HubSettings.supportDir)/Backups/Steam/"
         confirm.alertStyle = .warning
-        confirm.addButton(withTitle: "Restaurar original")
+        confirm.addButton(withTitle: "Quitar Millennium + Iniciar Steam normal")
         confirm.addButton(withTitle: "Cancelar")
         guard confirm.runModal() == .alertFirstButtonReturn else { return }
         workingIDs.insert(project.id)
-        status = "Restaurando Steam original..."
+        status = "Quitando Millennium y abriendo Steam normal..."
         Task {
             let res = await Task.detached(priority: .userInitiated) { () -> Result<String, Error> in
-                do { return .success(try ProjectActions.restoreSteamOriginal()) }
+                do { return .success(try ProjectActions.restoreSteamOriginal(project)) }
                 catch { return .failure(error) }
             }.value
             workingIDs.remove(project.id)
             switch res {
             case .success(let out): status = out
-            case .failure(let e): lastError = e.localizedDescription; status = "Error restaurando Steam original."
+            case .failure(let e): lastError = e.localizedDescription; status = "Error quitando Millennium."
             }
             refreshLocalState()
         }
@@ -295,5 +349,61 @@ final class HubModel: ObservableObject {
 
     func revealConfig() {
         NSWorkspace.shared.selectFile(HubSettings.configPath, inFileViewerRootedAtPath: HubSettings.supportDir)
+    }
+
+    // MARK: - TheCastleHub self-update
+
+    func checkForHubUpdate(manual: Bool = false) {
+        if case .checking = hubUpdateState { return }
+        hubUpdateState = .checking
+        if manual { status = "Buscando actualización de TheCastleHub..." }
+        Task {
+            do {
+                let release = try await HubUpdater.fetchLatestRelease()
+                hubLatestRelease = release
+                if HubUpdater.isNewerRelease(release), let asset = HubUpdater.preferredAssetURL(for: release) {
+                    let notes = (release.body ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    hubUpdateState = .available(tag: release.tag_name, url: release.html_url, assetURL: asset, notes: notes)
+                    status = "Actualización disponible: TheCastleHub \(release.tag_name)"
+                } else {
+                    hubUpdateState = .upToDate
+                    if manual { status = "TheCastleHub está actualizado (\(HubUpdater.currentVersionString()))." }
+                }
+            } catch {
+                hubUpdateState = .failed(error.localizedDescription)
+                if manual {
+                    lastError = error.localizedDescription
+                    status = "No se pudo comprobar la actualización de TheCastleHub."
+                }
+            }
+        }
+    }
+
+    func installHubUpdate() {
+        guard case .available(let tag, _, _, _) = hubUpdateState, let release = hubLatestRelease else { return }
+        let confirm = NSAlert()
+        confirm.messageText = "Actualizar TheCastleHub"
+        confirm.informativeText = "Se descargará \(tag) desde GitHub Releases, se instalará en /Applications/TheCastleHub.app y la app se reiniciará.\n\nSe pedirá permiso de administrador para reemplazar la app en /Applications."
+        confirm.alertStyle = .informational
+        confirm.addButton(withTitle: "Actualizar y reiniciar")
+        confirm.addButton(withTitle: "Cancelar")
+        guard confirm.runModal() == .alertFirstButtonReturn else { return }
+
+        hubUpdateState = .downloading(progress: "Descargando \(tag)...")
+        status = "Descargando actualización de TheCastleHub \(tag)..."
+        lastError = ""
+        Task {
+            do {
+                hubUpdateState = .installing
+                status = "Instalando TheCastleHub \(tag)..."
+                let installedPath = try await HubUpdater.downloadAndInstall(release: release)
+                status = "TheCastleHub \(tag) instalado en \(installedPath). Reiniciando..."
+                HubUpdater.relaunchInstalledApp()
+            } catch {
+                hubUpdateState = .failed(error.localizedDescription)
+                lastError = error.localizedDescription
+                status = "No se pudo actualizar TheCastleHub."
+            }
+        }
     }
 }

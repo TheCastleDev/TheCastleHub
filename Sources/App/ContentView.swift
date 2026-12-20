@@ -32,6 +32,115 @@ struct ContentView: View {
         }.ignoresSafeArea()
     }
 
+    @ViewBuilder
+    private var hubUpdateControl: some View {
+        switch model.hubUpdateState {
+        case .idle:
+            Button {
+                model.checkForHubUpdate(manual: true)
+            } label: {
+                Label("Buscar actualización", systemImage: "arrow.down.circle")
+                    .font(.caption.weight(.semibold))
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.white.opacity(0.82))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .help("Comprobar si hay una nueva release de TheCastleHub en GitHub")
+
+        case .checking:
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text("Buscando actualización...")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+        case .upToDate:
+            Button {
+                model.checkForHubUpdate(manual: true)
+            } label: {
+                Label("Actualizado", systemImage: "checkmark.circle")
+                    .font(.caption.weight(.semibold))
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.green.opacity(0.9))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .help("TheCastleHub está actualizado. Pulsa para volver a comprobar.")
+
+        case .available(let tag, let url, _, _):
+            HStack(spacing: 8) {
+                Button {
+                    model.installHubUpdate()
+                } label: {
+                    Label("Actualizar \(tag)", systemImage: "arrow.down.circle.fill")
+                        .font(.caption.weight(.bold))
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.white)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(Color(red: 0.20, green: 0.55, blue: 0.95), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .help("Descargar e instalar \(tag) desde GitHub Releases")
+
+                Button {
+                    if let u = URL(string: url) { NSWorkspace.shared.open(u) }
+                } label: {
+                    Image(systemName: "link")
+                        .font(.caption.weight(.semibold))
+                        .frame(width: 28, height: 28)
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.white.opacity(0.8))
+                .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .help("Ver release en GitHub")
+            }
+
+        case .downloading(let progress):
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text(progress)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+        case .installing:
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text("Instalando actualización...")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+        case .failed(let msg):
+            Button {
+                model.checkForHubUpdate(manual: true)
+            } label: {
+                Label("Error al actualizar", systemImage: "exclamationmark.triangle")
+                    .font(.caption.weight(.semibold))
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.orange)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .help(msg)
+        }
+    }
+
+
     private var header: some View {
         HStack(spacing: 14) {
             VStack(alignment: .leading, spacing: 3) {
@@ -41,8 +150,14 @@ struct ContentView: View {
                 Text("Software de TheCastleDev — categoría \(model.category.rawValue).")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                Text("v0.1 · \(Bundle.main.object(forInfoDictionaryKey: "TheCastleHubBuild") as? String ?? "desarrollo")")
+                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.55))
             }
             Spacer()
+
+            hubUpdateControl
+
             Picker("", selection: $model.category) {
                 ForEach(ProjectCategory.allCases, id: \.self) { c in
                     Text(c.rawValue).tag(c)
@@ -76,6 +191,10 @@ struct ContentView: View {
         .padding(.horizontal, 20)
         .padding(.top, 18)
         .padding(.bottom, 10)
+        .task {
+            model.checkForHubUpdate(manual: false)
+            model.refreshMillenniumRemote()
+        }
         .overlay(alignment: .bottom) {
             VStack(spacing: 0) {
                 if !model.status.isEmpty || !model.lastError.isEmpty {
@@ -114,10 +233,10 @@ struct ProjectCard: View {
                         if project.kind == .steamPatch {
                             chip("STEAM PATCH", color: Color.purple.opacity(0.35), text: .white.opacity(0.9))
                         }
-                        if project.localPath != nil {
-                            chip("Instalado", color: .white.opacity(0.10), text: .white.opacity(0.75))
+                        if project.applicationPath != nil {
+                            chip("App en /Applications", color: .white.opacity(0.10), text: .white.opacity(0.75))
                         } else {
-                            chip("No instalado", color: .white.opacity(0.08), text: .secondary)
+                            chip("App no encontrada", color: .white.opacity(0.08), text: .secondary)
                         }
                     }
                     Text(project.displayDescription)
@@ -139,28 +258,50 @@ struct ProjectCard: View {
                             Text("·").foregroundStyle(.secondary)
                             Text(project.language).font(.caption2).foregroundStyle(.secondary)
                         }
-                        if let local = project.localPath {
+                        if let appPath = project.applicationPath {
                             Text("·").foregroundStyle(.secondary)
-                            Text(local).font(.caption2).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                            Text(appPath).font(.caption2).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                        } else if let local = project.localPath {
+                            Text("Código: \(local)").font(.caption2).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
                         }
                     }
                 }
                 Spacer(minLength: 12)
                 HStack(spacing: 10) {
-                    if project.kind == .steamPatch, project.localPath != nil, (model.health[project.id]?.ok != true) {
+                    if project.kind == .steamPatch {
+                        let installState = model.steamMillenniumState(project)
+                        let buttonTitle: String = switch installState {
+                        case .absent: "Instalar Millennium"
+                        case .installed: "Quitar Millennium"
+                        case .updateAvailable: "Actualizar Millennium"
+                        case .needsRepair: "Corregir Millennium"
+                        }
+                        let buttonIcon: String = switch installState {
+                        case .absent: "wand.and.stars"
+                        case .installed: "arrow.uturn.backward"
+                        case .updateAvailable: "arrow.down.circle.fill"
+                        case .needsRepair: "wrench.and.screwdriver"
+                        }
+                        let buttonColor: Color = switch installState {
+                        case .absent: Color(red: 0.35, green: 0.45, blue: 0.95)
+                        case .installed: Color(red: 0.78, green: 0.28, blue: 0.30)
+                        case .updateAvailable: Color(red: 0.30, green: 0.52, blue: 0.94)
+                        case .needsRepair: .orange
+                        }
                         Button {
                             model.patchSteam(project)
                         } label: {
                             HStack(spacing: 8) {
-                                Image(systemName: "wand.and.stars")
-                                Text("Parchear Steam").fontWeight(.semibold)
+                                Image(systemName: buttonIcon)
+                                Text(buttonTitle).fontWeight(.semibold)
                             }
                             .foregroundStyle(.white)
                             .padding(.horizontal, 14)
                             .padding(.vertical, 10)
-                            .background(Color(red: 0.35, green: 0.45, blue: 0.95), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                            .background(buttonColor, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
                         }
                         .buttonStyle(.plain)
+                        .disabled(model.workingIDs.contains(project.id))
                     }
                     actionButton
                     moreMenu
@@ -254,9 +395,23 @@ struct ProjectCard: View {
             Divider()
             Button { showHealth = true } label: { Label("Ver salud / estado", systemImage: "heart.text.square") }
             if project.kind == .steamPatch {
-                Button { model.patchSteam(project) } label: { Label("Parchear Steam (backup+overlap)", systemImage: "wand.and.stars") }
-                    .disabled(project.localPath == nil)
-                Button { model.restoreSteamOriginal(project) } label: { Label("Restaurar Steam original", systemImage: "arrow.uturn.backward") }
+                let installState = model.steamMillenniumState(project)
+                let title: String = switch installState {
+                case .absent: "Instalar Millennium"
+                case .installed: "Quitar Millennium"
+                case .updateAvailable: "Actualizar Millennium"
+                case .needsRepair: "Corregir Millennium"
+                }
+                let icon: String = switch installState {
+                case .absent: "wand.and.stars"
+                case .installed: "arrow.uturn.backward"
+                case .updateAvailable: "arrow.down.circle.fill"
+                case .needsRepair: "wrench.and.screwdriver"
+                }
+                Button { model.patchSteam(project) } label: {
+                    Label(title, systemImage: icon)
+                }
+                .disabled(model.workingIDs.contains(project.id))
             }
             Divider()
             if project.localPath == nil {

@@ -1,0 +1,64 @@
+name: TheCastleHub macOS release
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: thecastlehub-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: macos-15-intel
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          repository: SteamClientHomebrew/Millennium
+          path: Millennium
+          ref: 38953e29319b4a8d5262d614c2756d646ae71558
+          submodules: recursive
+      - uses: oven-sh/setup-bun@v2
+      - name: Install build tools
+        run: brew install cmake ninja rust
+      - name: Build Millennium payload
+        working-directory: Millennium/src/typescript
+        run: |
+          cd ../..
+          git apply ../tools/millennium-macos-port.patch
+          cd src/typescript
+          bun install --frozen-lockfile
+          cd ttc && bun run build
+          cd ../sdk && bun run build
+          cd ../frontend && bun run build
+          cd ../../..
+          cmake --preset osx-release -DMILLENNIUM_BUILD_TESTS=OFF
+          cmake --build build/osx-release --parallel 3
+      - name: Embed Millennium payload
+        run: ./tools/package-millennium.sh "$GITHUB_WORKSPACE/Millennium"
+      - name: Build app and DMG
+        env:
+          THECASTLEHUB_RELEASE_TAG: ${{ github.ref_name }}
+          THECASTLEHUB_VERSION: ${{ github.ref_name }}
+        run: ./build.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: TheCastleHub-${{ github.ref_name }}-macOS-x86_64
+          path: build/TheCastleHub-*.dmg
+          if-no-files-found: error
+          retention-days: 30
+      - name: Publish tagged release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          shopt -s nullglob
+          dmgs=(build/TheCastleHub-*.dmg)
+          if [ ${#dmgs[@]} -eq 0 ]; then
+            echo "No se encontró ningún DMG en build/ para publicar." >&2
+            exit 1
+          fi
+          gh release create "$GITHUB_REF_NAME" "${dmgs[@]}" --title "TheCastleHub $GITHUB_REF_NAME" --generate-notes

@@ -1,0 +1,209 @@
+import Foundation
+import AppKit
+
+struct HubReleaseAsset: Decodable {
+    let name: String
+    let browser_download_url: String
+}
+
+struct HubRelease: Decodable {
+    let tag_name: String
+    let name: String?
+    let html_url: String
+    let body: String?
+    let draft: Bool
+    let prerelease: Bool
+    let assets: [HubReleaseAsset]
+}
+
+enum HubUpdateState: Equatable {
+    case idle
+    case checking
+    case upToDate
+    case available(tag: String, url: String, assetURL: String, notes: String)
+    case downloading(progress: String)
+    case installing
+    case failed(String)
+}
+
+enum HubUpdater {
+    static let repo = "TheCastleDev/TheCastleHub"
+    static let releasesAPI = "https://api.github.com/repos/\(repo)/releases/latest"
+
+    static func currentVersionString() -> String {
+        let short = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0"
+        let build = Bundle.main.object(forInfoDictionaryKey: "TheCastleHubBuild") as? String ?? ""
+        if build.isEmpty { return short }
+        return "\(short) (\(build))"
+    }
+
+    static func currentTag() -> String {
+        // In tagged release builds, TheCastleHubBuild can be set to tag/commit; prefer explicit tag env-style marker if present.
+        if let tag = Bundle.main.object(forInfoDictionaryKey: "TheCastleHubReleaseTag") as? String,
+           !tag.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return tag.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let short = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
+        return short.isEmpty ? "" : "v\(short)"
+    }
+
+    static func fetchLatestRelease() async throws -> HubRelease {
+        guard let url = URL(string: releasesAPI) else { throw URLError(.badURL) }
+        var req = URLRequest(url: url)
+        req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        req.setValue("TheCastleHub/0.1", forHTTPHeaderField: "User-Agent")
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        if let http = resp as? HTTPURLResponse, http.statusCode >= 400 {
+            let body = String(data: data, encoding: .utf8) ?? ""
+            throw NSError(domain: "GitHub", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: "GitHub API \(http.statusCode): \(body)"])
+        }
+        return try JSONDecoder().decode(HubRelease.self, from: data)
+    }
+
+    static func isNewerRelease(_ release: HubRelease) -> Bool {
+        let latest = normalizeVersion(release.tag_name)
+        guard !latest.isEmpty else { return false }
+        let current = normalizeVersion(currentComparableVersion())
+        if current.isEmpty { return true }
+        return compareVersions(latest, current) == .orderedDescending
+    }
+
+    private static func currentComparableVersion() -> String {
+        // Prefer explicit release tag embedded in app.
+        if let tag = Bundle.main.object(forInfoDictionaryKey: "TheCastleHubReleaseTag") as? String,
+           !tag.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return tag
+        }
+        let short = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
+        return short
+    }
+
+    private static func normalizeVersion(_ value: String) -> String {
+        var v = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        if v.hasPrefix("v") || v.hasPrefix("V") { v.removeFirst() }
+        // keep only leading numeric/dot/- suffix useful for compare
+        return v
+    }
+
+    private static func compareVersions(_ lhs: String, _ rhs: String) -> ComparisonResult {
+        let l = versionComponents(lhs)
+        let r = versionComponents(rhs)
+        let count = max(l.count, r.count)
+        for i in 0..<count {
+            let lv = i < l.count ? l[i] : 0
+            let rv = i < r.count ? r[i] : 0
+            if lv < rv { return .orderedAscending }
+            if lv > rv { return .orderedDescending }
+        }
+        // If numeric parts equal, non-pre-release wins over pre-release.
+        let lp = isPrerelease(lhs)
+        let rp = isPrerelease(rhs)
+        if lp != rp { return lp ? .orderedAscending : .orderedDescending }
+        return .orderedSame
+    }
+
+    private static func isPrerelease(_ value: String) -> Bool {
+        let v = value.lowercased()
+        return v.contains("-beta") || v.contains("-alpha") || v.contains("-rc") || v.contains("-dirty")
+    }
+
+    private static func versionComponents(_ value: String) -> [Int] {
+        let core = value.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? value
+        return core.split(separator: ".").map { part in
+            let digits = part.prefix { $0.isNumber }
+            return Int(digits) ?? 0
+        }
+    }
+
+    static func preferredDMGAsset(for release: HubRelease) -> HubReleaseAsset? {
+        // Releases de TheCastleHub publican un DMG (nombre esperado: TheCastleHub-<tag>.dmg).
+        if let exact = release.assets.first(where: { $0.name.lowercased().hasSuffix(".dmg") && $0.name.lowercased().contains("thecastlehub") }) {
+            return exact
+        }
+        return release.assets.first(where: { $0.name.lowercased().hasSuffix(".dmg") })
+    }
+
+    static func preferredAssetURL(for release: HubRelease) -> String? {
+        preferredDMGAsset(for: release)?.browser_download_url
+    }
+
+    static func downloadAndInstall(release: HubRelease) async throws -> String {
+        guard let asset = preferredDMGAsset(for: release), let assetURL = URL(string: asset.browser_download_url) else {
+            throw NSError(domain: "HubUpdater", code: 1, userInfo: [NSLocalizedDescriptionKey: "La release \(release.tag_name) no tiene un DMG descargable. Sube un asset .dmg a la release de GitHub."])
+        }
+
+        let fm = FileManager.default
+        let work = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("TheCastleHub-update-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: work, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: work) }
+
+        let dmgURL = work.appendingPathComponent("TheCastleHub.dmg")
+        let (tmp, resp) = try await URLSession.shared.download(from: assetURL)
+        if let http = resp as? HTTPURLResponse, http.statusCode >= 400 {
+            throw NSError(domain: "HubUpdater", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: "No se pudo descargar la actualización (HTTP \(http.statusCode))."])
+        }
+        try fm.moveItem(at: tmp, to: dmgURL)
+
+        let mountPoint = work.appendingPathComponent("mnt", isDirectory: true).path
+        try fm.createDirectory(atPath: mountPoint, withIntermediateDirectories: true)
+        _ = try run("/usr/bin/hdiutil", ["attach", dmgURL.path, "-nobrowse", "-readonly", "-mountpoint", mountPoint])
+        defer { _ = try? run("/usr/bin/hdiutil", ["detach", mountPoint, "-force"]) }
+
+        let mountedApp = mountPoint + "/TheCastleHub.app"
+        guard fm.fileExists(atPath: mountedApp) else {
+            throw NSError(domain: "HubUpdater", code: 2, userInfo: [NSLocalizedDescriptionKey: "El DMG no contiene TheCastleHub.app."])
+        }
+
+        let dest = "/Applications/TheCastleHub.app"
+        let staged = work.appendingPathComponent("TheCastleHub.app", isDirectory: true).path
+        try fm.copyItem(atPath: mountedApp, toPath: staged)
+        _ = try run("/usr/bin/codesign", ["--verify", "--deep", "--strict", staged])
+
+        let script = "rm -rf \(shellQuote(dest)) && ditto \(shellQuote(staged)) \(shellQuote(dest)) && xattr -cr \(shellQuote(dest)) && touch \(shellQuote(dest))"
+        _ = try run("/usr/bin/osascript", ["-e", "do shell script \(appleScriptString(script)) with administrator privileges"])
+
+        return dest
+    }
+
+    static func relaunchInstalledApp() {
+        let appPath = "/Applications/TheCastleHub.app"
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        proc.arguments = ["-n", appPath]
+        try? proc.run()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+            NSApp.terminate(nil)
+        }
+    }
+
+    private static func shellQuote(_ s: String) -> String {
+        "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    private static func appleScriptString(_ value: String) -> String {
+        "\"" + value
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"") + "\""
+    }
+
+    @discardableResult
+    private static func run(_ launchPath: String, _ args: [String]) throws -> String {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: launchPath)
+        p.arguments = args
+        let out = Pipe()
+        let err = Pipe()
+        p.standardOutput = out
+        p.standardError = err
+        try p.run()
+        p.waitUntilExit()
+        let outData = out.fileHandleForReading.readDataToEndOfFile()
+        let errData = err.fileHandleForReading.readDataToEndOfFile()
+        let text = ((String(data: outData, encoding: .utf8) ?? "") + (String(data: errData, encoding: .utf8) ?? ""))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if p.terminationStatus != 0 {
+            throw NSError(domain: "HubUpdater", code: Int(p.terminationStatus), userInfo: [NSLocalizedDescriptionKey: text.isEmpty ? "Comando falló (\(p.terminationStatus))" : text])
+        }
+        return text
+    }
+}
