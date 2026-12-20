@@ -1166,3 +1166,28 @@ index 5d8cb89d..3b88fa99 100644
 +}
  #endif
  } // namespace platform
+diff --git a/src/typescript/sdk/src/index.ts b/src/typescript/sdk/src/index.ts
+index 625ac6a4..c9b89bac 100644
+--- a/src/typescript/sdk/src/index.ts
++++ b/src/typescript/sdk/src/index.ts
+@@ -35,6 +35,20 @@ class Bootstrap {
+ 		/** Set Auth Token */
+ 		Object.assign((window.MILLENNIUM_API ??= {}), steambrewClientModule, millenniumApiModule, localizationModule);
+ 
++const R = (window as any).SP_REACT;
++if (R) {
++(window as any).MILLENNIUM_API.PanelSection ??= ({ title, children }: any) =>
++R.createElement(
++'div',
++{ className: 'PanelSection', style: { marginBottom: '16px' } },
++title ? R.createElement('div', { className: 'PanelSectionTitle', style: { fontWeight: 'bold', marginBottom: '8px', fontSize: '12px', opacity: 0.7, textTransform: 'uppercase' } }, title) : null,
++children,
++);
++(window as any).MILLENNIUM_API.PanelSectionRow ??= ({ children }: any) =>
++R.createElement('div', { className: 'PanelSectionRow', style: { padding: '6px 0' } }, children);
++}
++
++
+ 		/** send some diagnostics about the state of the frontend. it gets forwards to the MEP */
+ 		const apiEntries = Object.entries(window.MILLENNIUM_API);
+ 		const apiMissing = apiEntries.filter(([key, value]) => key !== 'pluginSelf' && (value === '' || value == null)).map(([key]) => key);

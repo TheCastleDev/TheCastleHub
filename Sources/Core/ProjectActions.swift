@@ -45,22 +45,77 @@ enum ProjectActions {
     private static var millenniumRuntimeRoot: String {
         NSHomeDirectory() + "/Library/Application Support/Millennium/runtime"
     }
-    private static var millenniumPayloadRoot: String? {
-        let bundled = Bundle.main.resourceURL?.appendingPathComponent("Millennium", isDirectory: true).path
-        if let bundled, FileManager.default.fileExists(atPath: bundled) { return bundled }
-        let executable = CommandLine.arguments.first ?? ""
-        guard !executable.isEmpty else { return nil }
-        let executableDirectory = ((executable as NSString).resolvingSymlinksInPath as NSString).deletingLastPathComponent
-        let adjacent = (executableDirectory as NSString).appendingPathComponent("../Resources/Millennium")
-        return FileManager.default.fileExists(atPath: adjacent) ? (adjacent as NSString).standardizingPath : nil
-    }
-    private static var millenniumPayloadVersion: String? {
-        guard let root = millenniumPayloadRoot,
-              let version = try? String(contentsOfFile: root + "/Version", encoding: .utf8)
+    private static func payloadVersion(at root: String) -> String? {
+        guard let version = try? String(contentsOfFile: root + "/Version", encoding: .utf8)
             .trimmingCharacters(in: .whitespacesAndNewlines),
               !version.isEmpty,
               version.range(of: "^[A-Za-z0-9._-]+$", options: .regularExpression) != nil else { return nil }
         return version
+    }
+
+    private static func payloadIsComplete(at root: String) -> Bool {
+        let fm = FileManager.default
+        let runtime = ["steam_osx", "libmillennium_bootstrap.dylib", "libmillennium.dylib", "libmillennium_hhx64.dylib", "libmillennium_child_hook.dylib", "libmillennium_luavm_x86"]
+        let assets = ["millennium-frontend.js", "loader/millennium.js"]
+        let chunks = (try? fm.contentsOfDirectory(atPath: root + "/Assets/loader/chunks")) ?? []
+        #if arch(x86_64)
+        let expectedArchitecture = "x86_64"
+        #elseif arch(arm64)
+        let expectedArchitecture = "arm64"
+        #else
+        let expectedArchitecture = "unsupported"
+        #endif
+        let payloadArchitecture = (try? String(contentsOfFile: root + "/Architecture", encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasFrameworks = (try? fm.contentsOfDirectory(atPath: root + "/Runtime/Frameworks").isEmpty) == false
+        return payloadVersion(at: root) != nil
+            && payloadArchitecture == expectedArchitecture
+            && runtime.allSatisfy { fm.isReadableFile(atPath: root + "/Runtime/" + $0) }
+            && hasFrameworks
+            && assets.allSatisfy { fm.isReadableFile(atPath: root + "/Assets/" + $0) }
+            && fm.isReadableFile(atPath: root + "/SteamMillennium-Info.plist")
+            && fm.isReadableFile(atPath: root + "/AppIcon.icns")
+            && chunks.contains(where: { $0.hasPrefix("chunk-") && $0.hasSuffix(".js") })
+    }
+
+    private static var millenniumPayloadCandidates: [String] {
+        var out: [String] = []
+        let fm = FileManager.default
+        if let bundled = Bundle.main.resourceURL?.appendingPathComponent("Millennium", isDirectory: true).path {
+            out.append(bundled)
+        }
+        let executable = CommandLine.arguments.first ?? ""
+        if !executable.isEmpty {
+            let executableDirectory = ((executable as NSString).resolvingSymlinksInPath as NSString).deletingLastPathComponent
+            out.append(((executableDirectory as NSString).appendingPathComponent("../Resources/Millennium") as NSString).standardizingPath)
+        }
+        // Repo/dev locations (useful when running an installed app but payload was regenerated in source tree).
+        out.append((fm.currentDirectoryPath as NSString).appendingPathComponent("Resources/Millennium"))
+        out.append(NSHomeDirectory() + "/Documents/Programacion/Generic/TheCastleHub/Resources/Millennium")
+        out.append(NSHomeDirectory() + "/Documents/Programacion/Generic/TheCastleHub/build/TheCastleHub.app/Contents/Resources/Millennium")
+        // De-dupe while preserving order.
+        var seen = Set<String>()
+        return out.filter { p in
+            let std = (p as NSString).standardizingPath
+            guard !seen.contains(std), fm.fileExists(atPath: std) else { return false }
+            seen.insert(std); return true
+        }
+    }
+
+    private static var millenniumPayloadRoot: String? {
+        let candidates = millenniumPayloadCandidates.filter { payloadIsComplete(at: $0) }
+        guard !candidates.isEmpty else { return millenniumPayloadCandidates.first }
+        // Pick the newest payload version; fall back to first complete.
+        return candidates.max(by: { lhs, rhs in
+            let lv = payloadVersion(at: lhs) ?? ""
+            let rv = payloadVersion(at: rhs) ?? ""
+            if lv == rv { return false }
+            return isNewerVersion(rv, than: lv)
+        }) ?? candidates.first
+    }
+
+    private static var millenniumPayloadVersion: String? {
+        guard let root = millenniumPayloadRoot else { return nil }
+        return payloadVersion(at: root)
     }
 
     static var latestMillenniumVersion: String { MillenniumRemote.latestKnownVersion ?? millenniumPayloadVersion ?? "desconocida" }
@@ -135,21 +190,45 @@ enum ProjectActions {
         return core.split(separator: ".").map { Int($0.filter { $0.isNumber }) ?? 0 }
     }
 
+    private static func gitDescribeInfo(_ value: String) -> (tagCore: [Int], commitsAhead: Int, isDirty: Bool, hasMacSuffix: Bool)? {
+        let clean = normalizeVersionToken(value)
+        // Examples: 3.7.0, 3.7.0-3-gbade7795-dirty, 3.7.0-3-gbade7795-dirty-macos-4c34af96
+        let parts = clean.split(separator: "-", omittingEmptySubsequences: false).map(String.init)
+        guard !parts.isEmpty else { return nil }
+        let core = parts[0].split(separator: ".").map { Int($0.filter { $0.isNumber }) ?? 0 }
+        guard !core.isEmpty else { return nil }
+        var ahead = 0
+        if parts.count >= 3, let n = Int(parts[1]), parts[2].hasPrefix("g") {
+            ahead = n
+        }
+        let dirty = clean.contains("dirty")
+        let mac = clean.contains("-macos-")
+        return (core, ahead, dirty, mac)
+    }
+
     private static func isNewerVersion(_ lhs: String, than rhs: String) -> Bool {
-        let l = versionCore(lhs)
-        let r = versionCore(rhs)
-        guard !l.isEmpty, !r.isEmpty else { return false }
-        let count = max(l.count, r.count)
+        guard let l = gitDescribeInfo(lhs), let r = gitDescribeInfo(rhs) else { return false }
+        let count = max(l.tagCore.count, r.tagCore.count)
         for i in 0..<count {
-            let lv = i < l.count ? l[i] : 0
-            let rv = i < r.count ? r[i] : 0
+            let lv = i < l.tagCore.count ? l.tagCore[i] : 0
+            let rv = i < r.tagCore.count ? r.tagCore[i] : 0
             if lv > rv { return true }
             if lv < rv { return false }
         }
-        // same numeric core: prefer non-dirty/non-local over dirty local, but don't guess much
-        let lDirty = lhs.contains("dirty") || lhs.contains("-macos-")
-        let rDirty = rhs.contains("dirty") || rhs.contains("-macos-")
-        if lDirty != rDirty { return !lDirty && rDirty }
+        // Same release core (e.g. both based on 3.7.0).
+        // A git-describe build with commits ahead of the tag is newer than the plain tag.
+        if l.commitsAhead != r.commitsAhead { return l.commitsAhead > r.commitsAhead }
+
+        // Same tag/commit distance: prefer a local macOS-patched build over plain/remote when comparing against remote,
+        // but do not claim remote is newer just because local is dirty/macOS-suffixed.
+        if l.hasMacSuffix != r.hasMacSuffix {
+            // If one is a plain remote tag/build and other is macOS packaged build at same base, treat macOS build as not older.
+            return l.hasMacSuffix && !r.hasMacSuffix ? false : false
+        }
+        if l.isDirty != r.isDirty {
+            // dirty vs clean at same commit distance is ambiguous; don't force update.
+            return false
+        }
         return false
     }
 
@@ -268,27 +347,7 @@ enum ProjectActions {
 
     private static func millenniumPayloadIsComplete() -> Bool {
         guard let root = millenniumPayloadRoot else { return false }
-        let fm = FileManager.default
-        let runtime = ["steam_osx", "libmillennium_bootstrap.dylib", "libmillennium.dylib", "libmillennium_hhx64.dylib", "libmillennium_child_hook.dylib", "libmillennium_luavm_x86"]
-        let assets = ["millennium-frontend.js", "loader/millennium.js"]
-        let chunks = (try? fm.contentsOfDirectory(atPath: root + "/Assets/loader/chunks")) ?? []
-        #if arch(x86_64)
-        let expectedArchitecture = "x86_64"
-        #elseif arch(arm64)
-        let expectedArchitecture = "arm64"
-        #else
-        let expectedArchitecture = "unsupported"
-        #endif
-        let payloadArchitecture = (try? String(contentsOfFile: root + "/Architecture", encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let hasFrameworks = (try? fm.contentsOfDirectory(atPath: root + "/Runtime/Frameworks").isEmpty) == false
-        return millenniumPayloadVersion != nil
-            && payloadArchitecture == expectedArchitecture
-            && runtime.allSatisfy { fm.isReadableFile(atPath: root + "/Runtime/" + $0) }
-            && hasFrameworks
-            && assets.allSatisfy { fm.isReadableFile(atPath: root + "/Assets/" + $0) }
-            && fm.isReadableFile(atPath: root + "/SteamMillennium-Info.plist")
-            && fm.isReadableFile(atPath: root + "/AppIcon.icns")
-            && chunks.contains(where: { $0.hasPrefix("chunk-") && $0.hasSuffix(".js") })
+        return payloadIsComplete(at: root)
     }
 
     static func install(_ project: HubProject, settings: HubSettings) throws -> String {
@@ -450,31 +509,31 @@ enum ProjectActions {
         let payloadVersion = millenniumPayloadVersion ?? ""
         let remoteVersion = MillenniumRemote.latestKnownVersion ?? ""
 
-        // Update available if we have a newer payload than what's installed.
-        if !payloadVersion.isEmpty, !installedVersion.isEmpty, installedVersion != payloadVersion {
-            // If payload is newer than installed, offer update. If payload is same/older but different, still allow repair/update path.
-            if isNewerVersion(payloadVersion, than: installedVersion) || normalizeVersionToken(payloadVersion) != normalizeVersionToken(installedVersion) {
-                return .updateAvailable
-            }
+        // 1) If the hub can see a newer macOS payload than the one installed, update.
+        if !payloadVersion.isEmpty, !installedVersion.isEmpty, isNewerVersion(payloadVersion, than: installedVersion) {
+            return .updateAvailable
         }
 
-        // Also offer update when GitHub has a newer release than the installed version,
-        // even if local payload metadata is stale/missing.
+        // 2) Installed build is ahead of the payload the running hub sees (common when payload was regenerated in source tree
+        //    but the installed /Applications/TheCastleHub.app is older). Allow update so we can install that newer payload.
+        if !payloadVersion.isEmpty, !installedVersion.isEmpty, isNewerVersion(installedVersion, than: payloadVersion) {
+            // If installed already matches the newest known payload, no update.
+            return .installed
+        }
+
+        // 3) If GitHub release is newer than what is installed, only offer update when we can actually build/package a newer payload.
+        //    (Upstream has no macOS release asset; we must build from source+patch.)
         if !remoteVersion.isEmpty, !installedVersion.isEmpty, isNewerVersion(remoteVersion, than: installedVersion) {
-            return .updateAvailable
+            if !payloadVersion.isEmpty, isNewerVersion(payloadVersion, than: installedVersion) { return .updateAvailable }
+            return .installed
         }
 
-        // If we know remote and installed looks older/different from remote tag but payload is missing, still show update.
-        if !remoteVersion.isEmpty, !installedVersion.isEmpty, normalizeVersionToken(installedVersion) != normalizeVersionToken(remoteVersion),
-           isNewerVersion(remoteVersion, than: installedVersion) {
-            return .updateAvailable
+        // 4) Same base version: don't nag. (Local macOS builds are often ahead of the upstream tag.)
+        if !payloadVersion.isEmpty, !installedVersion.isEmpty, normalizeVersionToken(payloadVersion) != normalizeVersionToken(installedVersion) {
+            // Different build ids at same/unknown ordering: prefer the newer-looking one; otherwise keep installed.
+            if isNewerVersion(payloadVersion, than: installedVersion) { return .updateAvailable }
         }
 
-        // Fallback to previous behavior.
-        if !payloadVersion.isEmpty { return installedVersion == payloadVersion ? .installed : .updateAvailable }
-        if !remoteVersion.isEmpty && !installedVersion.isEmpty {
-            return normalizeVersionToken(installedVersion) == normalizeVersionToken(remoteVersion) ? .installed : .updateAvailable
-        }
         return .installed
     }
 
