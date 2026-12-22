@@ -43,6 +43,10 @@ final class HubModel: ObservableObject {
     @Published var hubUpdateState: HubUpdateState = .idle
     @Published var hubLatestRelease: HubRelease? = nil
 
+    // Tests
+    @Published var testLogs: [String: String] = [:]
+    @Published var testRunning: Set<String> = []
+
     init() {
         let cached = GitHubProjects.loadCache()
         let base = cached.isEmpty ? Detector.knownLocalProjects(roots: settings.localRoots) : cached
@@ -247,6 +251,19 @@ final class HubModel: ObservableObject {
     func copyClone(_ project: HubProject) {
         ProjectActions.copyToClipboard("git clone " + ProjectActions.gitCloneURL(for: project))
         status = "Comando git clone copiado para \(project.name)."
+    }
+
+    func runTest(for project: HubProject) {
+        guard !testRunning.contains(project.id) else { return }
+        testRunning.insert(project.id)
+        status = "Probando \(project.name)..."
+        Task {
+            let result = await ProjectActions.test(project: project)
+            testLogs[project.id] = result.details.joined(separator: "\n")
+            testRunning.remove(project.id)
+            status = result.ok ? "Test OK: \(project.name)" : "Test falló: \(project.name) — \(result.summary)"
+            if !result.ok { lastError = result.summary }
+        }
     }
 
     func isSteamPatched(_ project: HubProject) -> Bool {

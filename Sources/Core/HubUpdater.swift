@@ -28,7 +28,8 @@ enum HubUpdateState: Equatable {
 
 enum HubUpdater {
     static let repo = "TheCastleDev/TheCastleHub"
-    static let releasesAPI = "https://api.github.com/repos/\(repo)/releases/latest"
+    static var apiBase: String = ProcessInfo.processInfo.environment["THECASTLEHUB_UPDATE_API_BASE"] ?? "https://api.github.com"
+    static var releasesAPI: String { "\(apiBase)/repos/\(repo)/releases/latest" }
 
     static func currentVersionString() -> String {
         let short = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0"
@@ -67,7 +68,7 @@ enum HubUpdater {
     }
 
     private static func fetchLatestReleaseFromList() async throws -> HubRelease? {
-        guard let url = URL(string: "https://api.github.com/repos/\(repo)/releases?per_page=10") else { return nil }
+        guard let url = URL(string: "\(apiBase)/repos/\(repo)/releases?per_page=10") else { return nil }
         var req = URLRequest(url: url)
         req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         req.setValue("TheCastleHub/0.1", forHTTPHeaderField: "User-Agent")
@@ -78,6 +79,9 @@ enum HubUpdater {
     }
 
     static func isNewerRelease(_ release: HubRelease) -> Bool {
+        if ProcessInfo.processInfo.environment["THECASTLEHUB_UPDATE_FORCE_INSTALL"] == "1" {
+            return true
+        }
         let latest = normalizeVersion(release.tag_name)
         guard !latest.isEmpty else { return false }
         let current = normalizeVersion(currentComparableVersion())
@@ -93,6 +97,105 @@ enum HubUpdater {
         }
         let short = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
         return short
+    }
+
+    static func testUpdateFlow() async -> (ok: Bool, log: String) {
+        var lines: [String] = []
+        func log(_ s: String) { lines.append(s) }
+        do {
+            log("1) Comprobando release real en GitHub...")
+            let release = try await fetchLatestRelease()
+            log("   OK: release \(release.tag_name) visible. asset=\(preferredDMGAsset(for: release)?.name ?? "ninguno")")
+            guard let asset = preferredDMGAsset(for: release), let assetURL = URL(string: asset.browser_download_url) else {
+                return (false, lines.joined(separator: "\n") + "\nERROR: la release no tiene DMG instalable.")
+            }
+
+            log("2) Levantando API local de prueba (misma estructura que GitHub, update forzada)...")
+            let work = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("TheCastleHub-update-test-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: work) }
+            let dmgURL = work.appendingPathComponent(asset.name)
+            let (tmp, resp) = try await URLSession.shared.download(from: assetURL)
+            if let http = resp as? HTTPURLResponse, http.statusCode >= 400 {
+                return (false, lines.joined(separator: "\n") + "\nERROR: no se pudo descargar el DMG real (HTTP \(http.statusCode)).")
+            }
+            try FileManager.default.moveItem(at: tmp, to: dmgURL)
+
+            let payload: [String: Any] = [
+                "tag_name": release.tag_name,
+                "name": release.name ?? release.tag_name,
+                "html_url": release.html_url,
+                "body": "Test de actualización local",
+                "draft": false,
+                "prerelease": false,
+                "assets": [[
+                    "name": asset.name,
+                    "browser_download_url": dmgURL.absoluteString
+                ]]
+            ]
+            let json = try JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted])
+            let latestPath = work.appendingPathComponent("latest.json")
+            try json.write(to: latestPath)
+
+            let py = """
+import json, http.server, socketserver, os, sys
+base = sys.argv[1]
+port = int(sys.argv[2])
+latest = open(os.path.join(base,'latest.json'),'rb').read()
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path.endswith('/releases/latest'):
+            self.send_response(200); self.send_header('Content-Type','application/json'); self.end_headers(); self.wfile.write(latest)
+        elif self.path.endswith('/releases?per_page=10'):
+            self.send_response(200); self.send_header('Content-Type','application/json'); self.end_headers(); self.wfile.write(b'['+latest+b']')
+        else:
+            self.send_response(404); self.end_headers()
+    def log_message(self, fmt, *args): pass
+class S(socketserver.TCPServer):
+    allow_reuse_address = True
+S(('127.0.0.1', port), H).serve_forever()
+"""
+            let pyPath = work.appendingPathComponent("srv.py")
+            try py.write(to: pyPath, atomically: true, encoding: .utf8)
+            let port = Int.random(in: 18100...18999)
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+            proc.arguments = [pyPath.path, work.path, String(port)]
+            try proc.run()
+            defer { proc.terminate() }
+            try await Task.sleep(nanoseconds: 400_000_000)
+
+            let oldBase = apiBase
+            let oldForce = ProcessInfo.processInfo.environment["THECASTLEHUB_UPDATE_FORCE_INSTALL"]
+            let oldDest = ProcessInfo.processInfo.environment["THECASTLEHUB_UPDATE_DEST"]
+            let oldNoRelaunch = ProcessInfo.processInfo.environment["THECASTLEHUB_UPDATE_NO_RELAUNCH"]
+            apiBase = "http://127.0.0.1:\(port)"
+            setenv("THECASTLEHUB_UPDATE_FORCE_INSTALL", "1", 1)
+            let dest = work.appendingPathComponent("TheCastleHub.app").path
+            setenv("THECASTLEHUB_UPDATE_DEST", dest, 1)
+            setenv("THECASTLEHUB_UPDATE_NO_RELAUNCH", "1", 1)
+            defer {
+                apiBase = oldBase
+                if let oldForce { setenv("THECASTLEHUB_UPDATE_FORCE_INSTALL", oldForce, 1) } else { unsetenv("THECASTLEHUB_UPDATE_FORCE_INSTALL") }
+                if let oldDest { setenv("THECASTLEHUB_UPDATE_DEST", oldDest, 1) } else { unsetenv("THECASTLEHUB_UPDATE_DEST") }
+                if let oldNoRelaunch { setenv("THECASTLEHUB_UPDATE_NO_RELAUNCH", oldNoRelaunch, 1) } else { unsetenv("THECASTLEHUB_UPDATE_NO_RELAUNCH") }
+            }
+
+            log("3) Consultando API local...")
+            let mock = try await fetchLatestRelease()
+            log("   OK: API local responde tag=\(mock.tag_name)")
+            guard isNewerRelease(mock) else {
+                return (false, lines.joined(separator: "\n") + "\nERROR: la release mock no se consideró actualizable.")
+            }
+            log("4) Instalando update de prueba en destino temporal...")
+            let installed = try await downloadAndInstall(release: mock)
+            let ok = FileManager.default.fileExists(atPath: installed + "/Contents/MacOS/TheCastleHub")
+            log(ok ? "   OK: app instalada en \(installed)" : "   ERROR: no apareció el binario instalado")
+            return (ok, lines.joined(separator: "\n") + (ok ? "\nRESULTADO: actualización verificada (reinstalación forzada)." : "\nRESULTADO: fallo."))
+        } catch {
+            log("ERROR: \(error.localizedDescription)")
+            return (false, lines.joined(separator: "\n"))
+        }
     }
 
     private static func normalizeVersion(_ value: String) -> String {
@@ -155,11 +258,15 @@ enum HubUpdater {
         defer { try? fm.removeItem(at: work) }
 
         let dmgURL = work.appendingPathComponent("TheCastleHub.dmg")
-        let (tmp, resp) = try await URLSession.shared.download(from: assetURL)
-        if let http = resp as? HTTPURLResponse, http.statusCode >= 400 {
-            throw NSError(domain: "HubUpdater", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: "No se pudo descargar la actualización (HTTP \(http.statusCode))."])
+        if assetURL.isFileURL {
+            try fm.copyItem(at: assetURL, to: dmgURL)
+        } else {
+            let (tmp, resp) = try await URLSession.shared.download(from: assetURL)
+            if let http = resp as? HTTPURLResponse, http.statusCode >= 400 {
+                throw NSError(domain: "HubUpdater", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: "No se pudo descargar la actualización (HTTP \(http.statusCode))."])
+            }
+            try fm.moveItem(at: tmp, to: dmgURL)
         }
-        try fm.moveItem(at: tmp, to: dmgURL)
 
         let mountPoint = work.appendingPathComponent("mnt", isDirectory: true).path
         try fm.createDirectory(atPath: mountPoint, withIntermediateDirectories: true)
@@ -171,19 +278,27 @@ enum HubUpdater {
             throw NSError(domain: "HubUpdater", code: 2, userInfo: [NSLocalizedDescriptionKey: "El DMG no contiene TheCastleHub.app."])
         }
 
-        let dest = "/Applications/TheCastleHub.app"
+        let dest = ProcessInfo.processInfo.environment["THECASTLEHUB_UPDATE_DEST"] ?? "/Applications/TheCastleHub.app"
         let staged = work.appendingPathComponent("TheCastleHub.app", isDirectory: true).path
         try fm.copyItem(atPath: mountedApp, toPath: staged)
         _ = try run("/usr/bin/codesign", ["--verify", "--deep", "--strict", staged])
 
-        let script = "rm -rf \(shellQuote(dest)) && ditto \(shellQuote(staged)) \(shellQuote(dest)) && xattr -cr \(shellQuote(dest)) && touch \(shellQuote(dest))"
-        _ = try run("/usr/bin/osascript", ["-e", "do shell script \(appleScriptString(script)) with administrator privileges"])
+        if dest.hasPrefix("/Applications/") {
+            let script = "rm -rf \(shellQuote(dest)) && ditto \(shellQuote(staged)) \(shellQuote(dest)) && xattr -cr \(shellQuote(dest)) && touch \(shellQuote(dest))"
+            _ = try run("/usr/bin/osascript", ["-e", "do shell script \(appleScriptString(script)) with administrator privileges"])
+        } else {
+            if fm.fileExists(atPath: dest) { try fm.removeItem(atPath: dest) }
+            try fm.copyItem(atPath: staged, toPath: dest)
+        }
 
         return dest
     }
 
     static func relaunchInstalledApp() {
-        let appPath = "/Applications/TheCastleHub.app"
+        let appPath = ProcessInfo.processInfo.environment["THECASTLEHUB_UPDATE_DEST"] ?? "/Applications/TheCastleHub.app"
+        if ProcessInfo.processInfo.environment["THECASTLEHUB_UPDATE_NO_RELAUNCH"] == "1" {
+            return
+        }
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
         proc.arguments = ["-n", appPath]

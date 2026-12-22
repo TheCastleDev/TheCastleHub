@@ -313,11 +313,14 @@ struct ProjectCard: View {
         .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(.white.opacity(0.08)))
         .shadow(color: .black.opacity(0.18), radius: 10, y: 6)
         .alert("Salud · \(project.name)", isPresented: $showHealth) {
+            Button("Probar ahora") { model.runTest(for: project) }
             Button("OK", role: .cancel) {}
         } message: {
             let h = model.health[project.id]
-            let lines = (h?.details ?? ["Sin información."]).joined(separator: "\n")
-            Text(lines)
+            let healthLines = (h?.details ?? ["Sin información."]).joined(separator: "\n")
+            let test = model.testLogs[project.id]
+            let testBlock = test.map { "\n\n--- Último test ---\n\($0)" } ?? ""
+            Text(healthLines + testBlock)
         }
     }
 

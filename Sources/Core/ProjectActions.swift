@@ -405,6 +405,259 @@ enum ProjectActions {
         return false
     }
 
+    struct ProjectTestResult {
+        var ok: Bool
+        var summary: String
+        var details: [String] = []
+    }
+
+    static func test(project: HubProject) async -> ProjectTestResult {
+        var lines: [String] = []
+        func log(_ s: String) { lines.append(s) }
+        let name = project.name.lowercased()
+
+        // 1) Updates check (siempre primero)
+        log("== Actualizaciones ==")
+        if project.kind == .steamPatch {
+            await refreshMillenniumLatestFromGitHub(force: true)
+            let state = millenniumInstallState()
+            let remote = MillenniumRemote.latestKnownVersion ?? "desconocida"
+            let localPayload = millenniumPayloadVersion ?? "sin payload"
+            let installed = installedMillenniumVersion() ?? "no instalado"
+            log("Remoto (GitHub): \(remote)")
+            log("Payload en Hub: \(localPayload)")
+            log("Instalado: \(installed)")
+            log("Estado: \(state)")
+            if remote == "desconocida" {
+                return ProjectTestResult(ok: false, summary: "No se pudo comprobar update de Millennium", details: lines + ["Causa probable: sin red o API de GitHub no respondió."])
+            }
+        } else if name == "thecastlehub" {
+            do {
+                let release = try await HubUpdater.fetchLatestRelease()
+                let asset = HubUpdater.preferredDMGAsset(for: release)?.name ?? "ninguno"
+                log("GitHub release: \(release.tag_name) (asset: \(asset))")
+                if HubUpdater.isNewerRelease(release) { log("Hay update disponible.") } else { log("No hay update nuevo, pero la API respondió bien.") }
+            } catch {
+                log("ERROR comprobando update: \(error.localizedDescription)")
+                return ProjectTestResult(ok: false, summary: "Fallo al comprobar actualización", details: lines)
+            }
+        } else {
+            // proyecto git normal
+            guard let path = project.localPath else {
+                log("No hay copia local; no se puede probar git pull/fetch.")
+                return ProjectTestResult(ok: false, summary: "Sin copia local para probar updates", details: lines)
+            }
+            let fetch = runCapture("/usr/bin/env", ["git", "-C", path, "fetch", "--all", "--prune"])
+            if fetch.code != 0 {
+                log("ERROR git fetch: \((fetch.err.isEmpty ? fetch.out : fetch.err).trimmingCharacters(in: .whitespacesAndNewlines))")
+                return ProjectTestResult(ok: false, summary: "Fallo al comprobar actualización (git fetch)", details: lines)
+            }
+            let st = runCapture("/usr/bin/env", ["git", "-C", path, "status", "-sb"])
+            log((st.out + st.err).trimmingCharacters(in: .whitespacesAndNewlines))
+            log("Comprobación de updates OK.")
+        }
+
+        // 2) Prueba específica por proyecto
+        log("")
+        log("== Prueba funcional ==")
+        switch name {
+        case "thecastlehub":
+            let r = await HubUpdater.testUpdateFlow()
+            lines.append(contentsOf: r.log.components(separatedBy: "\n"))
+            return ProjectTestResult(ok: r.ok, summary: r.ok ? "Update de TheCastleHub verificada" : "Falló test de update de TheCastleHub", details: lines)
+
+        case "millennium":
+            let payload = millenniumPayloadRoot ?? "(no encontrado)"
+            log("Payload: \(payload)")
+            log("Completo: \(millenniumPayloadIsComplete())")
+            log("Version payload: \(millenniumPayloadVersion ?? "-")")
+            let problems = millenniumInstallProblems()
+            if problems.isEmpty {
+                log("Instalación actual: OK / no instalada con problemas detectados.")
+            } else {
+                log("Problemas detectados: \(problems.joined(separator: "; "))")
+            }
+            // Test de "parcheo" seguro: validar que el payload puede copiarse a staging (sin tocar Steam)
+            if millenniumPayloadIsComplete(), let src = millenniumPayloadRoot {
+                let tmp = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("millennium-test-\(UUID().uuidString)", isDirectory: true)
+                do {
+                    try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+                    defer { try? FileManager.default.removeItem(at: tmp) }
+                    let needed = ["Runtime/steam_osx","Runtime/libmillennium_bootstrap.dylib","Assets/millennium-frontend.js","SteamMillennium-Info.plist"]
+                    for rel in needed {
+                        let p = (src as NSString).appendingPathComponent(rel)
+                        guard FileManager.default.fileExists(atPath: p) else { throw NSError(domain:"Test", code:1, userInfo:[NSLocalizedDescriptionKey:"Falta \(rel)"]) }
+                    }
+                    log("Payload válido para parcheo/integración (archivos críticos presentes).")
+                    return ProjectTestResult(ok: true, summary: "Millennium: payload listo (update OK, parcheo verificable)", details: lines)
+                } catch {
+                    log("ERROR: \(error.localizedDescription)")
+                    return ProjectTestResult(ok: false, summary: "Millennium: payload incompleto", details: lines)
+                }
+            }
+            return ProjectTestResult(ok: false, summary: "Millennium: falta payload para probar parcheo", details: lines)
+
+        case "macprot":
+            return await testMacProt(project: project, lines: lines)
+
+        default:
+            // test genérico: si tiene app instalada, ok; si es git, ya comprobamos fetch
+            if let local = project.localPath {
+                let exists = FileManager.default.fileExists(atPath: local)
+                log("Ruta local: \(local) existe=\(exists)")
+                return ProjectTestResult(ok: exists, summary: exists ? "Proyecto OK (update comprobado)" : "Ruta local no existe", details: lines)
+            }
+            return ProjectTestResult(ok: true, summary: "Update comprobado (sin copia local)", details: lines)
+        }
+    }
+
+    private static func testMacProt(project: HubProject, lines: [String]) async -> ProjectTestResult {
+        var lines = lines
+        func log(_ s: String) { lines.append(s) }
+        let fm = FileManager.default
+        let repo = project.localPath ?? (NSHomeDirectory() + "/Documents/Programacion/Generic/MacProt")
+
+        // A) Parcheo GE-Proton con todos los parches (comprobación real contra GitHub + reglas)
+        log("A) Test de parcheo GE-Proton (todos los grupos)...")
+        let tag = "GE-Proton11-19"
+        let groups = ["lsteamclient","proton-ds5-haptic","game-patches","proton","ge-video-rework"]
+        var allOk = true
+        do {
+            let tmp = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("macprot-test-\(UUID().uuidString)", isDirectory: true)
+            try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+            defer { try? fm.removeItem(at: tmp) }
+            let ge = tmp.appendingPathComponent("ge").path
+            let clone = runCapture("/usr/bin/env", ["git", "clone", "--filter=blob:none", "--no-checkout", "https://github.com/GloriousEggroll/proton-ge-custom.git", ge])
+            guard clone.code == 0 else { throw NSError(domain:"Test", code:1, userInfo:[NSLocalizedDescriptionKey:(clone.err.isEmpty ? clone.out : clone.err)]) }
+            _ = runCapture("/usr/bin/env", ["git", "-C", ge, "fetch", "--depth", "1", "origin", "tag", tag])
+            let checkout = runCapture("/usr/bin/env", ["git", "-C", ge, "checkout", "refs/tags/\(tag)"])
+            if checkout.code != 0 { log("AVISO checkout tag: \((checkout.err+checkout.out).trimmingCharacters(in: .whitespacesAndNewlines))") }
+
+            for g in groups {
+                let p = (ge as NSString).appendingPathComponent("patches/\(g)")
+                let files = ((try? fm.contentsOfDirectory(atPath: p)) ?? []).filter { $0.hasSuffix(".patch") }
+                let ok = !files.isEmpty
+                log(" - \(g): \(ok ? "OK" : "FALTA") (\(files.count) parches)")
+                if !ok { allOk = false }
+            }
+
+            // verificar gitlinks de wine para el tag
+            let wine = runCapture("/usr/bin/env", ["git", "-C", ge, "ls-tree", "refs/tags/\(tag)", "--", "wine"])
+            let staging = runCapture("/usr/bin/env", ["git", "-C", ge, "ls-tree", "refs/tags/\(tag)", "--", "wine-staging"])
+            let wineLine = wine.out.trimmingCharacters(in: .whitespacesAndNewlines)
+            let stagingLine = staging.out.trimmingCharacters(in: .whitespacesAndNewlines)
+            log("gitlink wine: \(wineLine)")
+            log("gitlink wine-staging: \(stagingLine)")
+            let wineOk = wine.code == 0 && wineLine.contains("160000") && wineLine.contains("wine")
+            let stagingOk = staging.code == 0 && stagingLine.contains("160000") && stagingLine.contains("wine-staging")
+            if !wineOk || !stagingOk { allOk = false; log("ERROR: no se pudieron leer gitlinks del tag.") }
+            else { log("OK: gitlinks de Wine/Wine-Staging resueltos para \(tag).") }
+        } catch {
+            allOk = false
+            log("ERROR: \(error.localizedDescription)")
+        }
+
+        // B) Test instalar plugin Millennium (sin tocar instalación real)
+        log("")
+        log("B) Test plugin Millennium de MacProt (payload)...")
+        let bundledCandidates = [
+            Bundle.main.resourceURL?.appendingPathComponent("Millennium-Plugin/macprot_compat", isDirectory: true).path,
+            (repo as NSString).appendingPathComponent("millennium-plugin"),
+            (repo as NSString).appendingPathComponent("build/MacProt Manager.app/Contents/Resources/Millennium-Plugin/macprot_compat"),
+        ].compactMap { $0 }
+        let bundled = bundledCandidates.first(where: { fm.fileExists(atPath: ($0 as NSString).appendingPathComponent("plugin.json")) }) ?? bundledCandidates[0]
+        log("Payload: \(bundled)")
+        let required = ["plugin.json", ".millennium/Dist/index.js", "backend/main.lua", "millennium.toml", "frontend/index.tsx"]
+        var pluginOk = true
+        for rel in required {
+            let p = (bundled as NSString).appendingPathComponent(rel)
+            let exists = fm.fileExists(atPath: p)
+            log(" - \(rel): \(exists ? "OK" : "FALTA")")
+            if !exists { pluginOk = false }
+        }
+        if let data = try? Data(contentsOf: URL(fileURLWithPath: (bundled as NSString).appendingPathComponent("plugin.json"))),
+           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            log(" plugin.json version=\(json["version"] ?? "?") name=\(json["name"] ?? "?")")
+        }
+        // simulación de instalación a temp (misma operación que haría el instalador: copiar payload)
+        do {
+            let tmp = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("macprot-plugin-test-\(UUID().uuidString)", isDirectory: true)
+            try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+            defer { try? fm.removeItem(at: tmp) }
+            let src = URL(fileURLWithPath: bundled, isDirectory: true)
+            let dst = tmp.appendingPathComponent("macprot_compat", isDirectory: true)
+            if fm.fileExists(atPath: src.path) {
+                try fm.copyItem(at: src, to: dst)
+                let copied = fm.fileExists(atPath: dst.appendingPathComponent("backend/main.lua").path)
+                    && fm.fileExists(atPath: dst.appendingPathComponent(".millennium/Dist/index.js").path)
+                log(" Simulación instalar plugin en temp: \(copied ? "OK" : "FALLO")")
+                if !copied { pluginOk = false }
+            } else {
+                log(" No se encontró payload del plugin para simular instalación.")
+                pluginOk = false
+            }
+        } catch {
+            pluginOk = false
+            log(" ERROR simulando instalación plugin: \(error.localizedDescription)")
+        }
+
+        // C) Test fixear Heroic (dry-run seguro)
+        log("")
+        log("C) Test fix Heroic (detección/reparación segura)...")
+        let heroicRoot = fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/heroic/GamesConfig")
+        if fm.fileExists(atPath: heroicRoot.path) {
+            let files = (try? fm.contentsOfDirectory(at: heroicRoot, includingPropertiesForKeys: nil)) ?? []
+            let jsons = files.filter { $0.pathExtension == "json" }
+            var candidates = 0
+            for file in jsons {
+                guard let data = try? Data(contentsOf: file),
+                      let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
+                for (_, v) in object {
+                    guard let settings = v as? [String: Any],
+                          let wine = settings["wineVersion"] as? [String: Any],
+                          (wine["name"] as? String)?.hasPrefix("MacProton - ") == true,
+                          settings["enviromentOptions"] == nil || settings["enviromentOptions"] is NSNull else { continue }
+                    candidates += 1
+                }
+            }
+            log("Configs Heroic con MacProton y enviromentOptions ausente/null: \(candidates)")
+            log("Reparación disponible: HeroicGameConfig.repairMissingEnvironmentOptions() (hace backup antes de escribir). No se ejecuta en test.")
+        } else {
+            log("Heroic no tiene GamesConfig en este usuario (nada que reparar). Test OK.")
+        }
+
+        // D) CLI MacProt disponible
+        log("")
+        log("D) Binario/CLI MacProt...")
+        let cli = (repo as NSString).appendingPathComponent("build/macprot")
+        if fm.isExecutableFile(atPath: cli) {
+            let r = runCapture(cli, ["--help"])
+            let ok = r.code == 0 || (r.out + r.err).contains("MacProt CLI")
+            log("CLI: \(ok ? "OK" : "falló")")
+            if !ok { allOk = false }
+        } else {
+            log("CLI no encontrado en \(cli) (no bloqueante).")
+        }
+
+        let ok = allOk && pluginOk
+        return ProjectTestResult(ok: ok, summary: ok ? "MacProt: tests OK" : "MacProt: algún test falló", details: lines)
+    }
+
+    private static func runCapture(_ launchPath: String, _ args: [String], cwd: String? = nil) -> (code: Int32, out: String, err: String) {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: launchPath)
+        p.arguments = args
+        if let cwd { p.currentDirectoryURL = URL(fileURLWithPath: cwd) }
+        let out = Pipe(); let err = Pipe()
+        p.standardOutput = out; p.standardError = err
+        do { try p.run(); p.waitUntilExit() } catch {
+            return (127, "", error.localizedDescription)
+        }
+        let o = String(data: out.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        let e = String(data: err.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        return (p.terminationStatus, o, e)
+    }
+
     static func health(for project: HubProject) -> ProjectHealth {
         switch project.kind {
         case .steamPatch:
