@@ -53,11 +53,28 @@ enum HubUpdater {
         req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         req.setValue("TheCastleHub/0.1", forHTTPHeaderField: "User-Agent")
         let (data, resp) = try await URLSession.shared.data(for: req)
-        if let http = resp as? HTTPURLResponse, http.statusCode >= 400 {
-            let body = String(data: data, encoding: .utf8) ?? ""
-            throw NSError(domain: "GitHub", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: "GitHub API \(http.statusCode): \(body)"])
+        if let http = resp as? HTTPURLResponse {
+            if http.statusCode == 404 {
+                if let fallback = try await fetchLatestReleaseFromList() { return fallback }
+                throw NSError(domain: "HubUpdater", code: 404, userInfo: [NSLocalizedDescriptionKey: "No hay ninguna release publicada en GitHub para TheCastleHub todavía. Publica un tag v* para crearla."])
+            }
+            if http.statusCode >= 400 {
+                let body = String(data: data, encoding: .utf8) ?? ""
+                throw NSError(domain: "GitHub", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: "GitHub API \(http.statusCode): \(body)"])
+            }
         }
         return try JSONDecoder().decode(HubRelease.self, from: data)
+    }
+
+    private static func fetchLatestReleaseFromList() async throws -> HubRelease? {
+        guard let url = URL(string: "https://api.github.com/repos/\(repo)/releases?per_page=10") else { return nil }
+        var req = URLRequest(url: url)
+        req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        req.setValue("TheCastleHub/0.1", forHTTPHeaderField: "User-Agent")
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        guard let http = resp as? HTTPURLResponse, http.statusCode < 400 else { return nil }
+        let releases = try JSONDecoder().decode([HubRelease].self, from: data)
+        return releases.first(where: { !$0.draft && !$0.prerelease }) ?? releases.first(where: { !$0.draft })
     }
 
     static func isNewerRelease(_ release: HubRelease) -> Bool {
