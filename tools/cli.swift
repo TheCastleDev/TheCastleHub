@@ -11,6 +11,7 @@ func usage() {
       thecastlehub open <name>
       thecastlehub clone <name>
       thecastlehub millennium-repair [--no-launch]
+      thecastlehub millennium-reinstall [--no-launch]
     """)
 }
 
@@ -74,6 +75,21 @@ struct CastleHubCLI {
             }
             let shouldLaunch = !args.contains("--no-launch")
             do {
+                print(try ProjectActions.patchSteam(project, launchAfter: shouldLaunch))
+            } catch {
+                fputs("error: \(error.localizedDescription)\n", stderr)
+                exit(1)
+            }
+        case "millennium-reinstall":
+            guard let project = loadProjects().first(where: { $0.kind == .steamPatch }) else {
+                fputs("No se encontró el proyecto Millennium.\n", stderr); exit(2)
+            }
+            let shouldLaunch = !args.contains("--no-launch")
+            do {
+                // Restaura Steam desde el backup verificado y vuelve a integrar el payload
+                // incluido en esta copia del Hub. Así se pueden aplicar builds con el mismo
+                // tag de git pero distinto hash de parche macOS.
+                print(try ProjectActions.restoreSteamOriginal(project, launchAfter: false))
                 print(try ProjectActions.patchSteam(project, launchAfter: shouldLaunch))
             } catch {
                 fputs("error: \(error.localizedDescription)\n", stderr)

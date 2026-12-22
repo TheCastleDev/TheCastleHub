@@ -32,15 +32,25 @@ done
 /usr/bin/ditto "$SOURCE/src/typescript/.frontend.bin" "$DEST/Assets/millennium-frontend.js"
 /usr/bin/ditto "$SOURCE/src/typescript/sdk/build/millennium.js" "$DEST/Assets/loader/millennium.js"
 
-# Parche fallback para PanelSection / PanelSectionRow (evita React Error #130)
+# Parche fallback para PanelSection / PanelSectionRow (evita React Error #130).
+# El SDK ya lo instala en loadMillennium() y startBrowser(); esto cubre loaders
+# preconstruidos y tolera el orden en que el minificador emita las imports.
 /usr/bin/python3 - "$DEST/Assets/loader/millennium.js" << 'PY'
-import pathlib, sys
+import pathlib, re, sys
 p = pathlib.Path(sys.argv[1])
 txt = p.read_text()
-target = "Object.assign(window.MILLENNIUM_API??={},n,i,e);"
-patch = target + """const R=window.SP_REACT;R&&(window.MILLENNIUM_API.PanelSection??=({title:n,children:i})=>R.createElement("div",{className:"PanelSection",style:{marginBottom:"16px"}},n?R.createElement("div",{className:"PanelSectionTitle",style:{fontWeight:"bold",marginBottom:"8px",fontSize:"12px",opacity:.7,textTransform:"uppercase"}},n):null,i),window.MILLENNIUM_API.PanelSectionRow??=({children:n})=>R.createElement("div",{className:"PanelSectionRow",style:{padding:"6px 0"}},n));"""
-if target in txt and "PanelSection??=" not in txt:
-    p.write_text(txt.replace(target, patch, 1))
+if "PanelSection??=" not in txt:
+    fallback = ('const R=window.SP_REACT;R&&(window.MILLENNIUM_API.PanelSection??=({title:n,children:i})=>'
+                'R.createElement("div",{className:"PanelSection",style:{marginBottom:"16px"}},'
+                'n?R.createElement("div",{className:"PanelSectionTitle",style:{fontWeight:"bold",marginBottom:"8px",'
+                'fontSize:"12px",opacity:.7,textTransform:"uppercase"}},n):null,i),'
+                'window.MILLENNIUM_API.PanelSectionRow??=({children:n})=>'
+                'R.createElement("div",{className:"PanelSectionRow",style:{padding:"6px 0"}},n));')
+    for pattern in (r'Object\.assign\(window\.MILLENNIUM_API\?\?=\{\},[^;]+;', r'window\.MILLENNIUM_API=\{[^;]+\};'):
+        txt, count = re.subn(pattern, lambda m: m.group(0) + fallback, txt, count=1)
+        if count:
+            break
+    p.write_text(txt)
 PY
 
 for chunk in "$SOURCE"/src/typescript/sdk/build/chunks/chunk-*.js; do

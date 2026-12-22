@@ -1167,27 +1167,90 @@ index 5d8cb89d..3b88fa99 100644
  #endif
  } // namespace platform
 diff --git a/src/typescript/sdk/src/index.ts b/src/typescript/sdk/src/index.ts
-index 625ac6a4..c9b89bac 100644
+index 625ac6a4..71f8f72b 100644
 --- a/src/typescript/sdk/src/index.ts
 +++ b/src/typescript/sdk/src/index.ts
-@@ -35,6 +35,20 @@ class Bootstrap {
+@@ -27,6 +27,39 @@ class Bootstrap {
+ 		this.logger.log('Loading Millennium Software Development Kit...');
+ 	}
+ 
++	/**
++	 * Steam's current UI no longer exports `PanelSection` / `PanelSectionRow`. Plugins
++	 * still import them from the SDK, so a missing export becomes an undefined React
++	 * element (minified error #130). Resolve SP_REACT when the component renders: the
++	 * browser path can initialise the API before the React globals are injected.
++	 */
++	private installPanelFallbacks() {
++		const api = (window as any).MILLENNIUM_API ??= {};
++		api.PanelSection ??= ({ title, children }: any) => {
++			const R = (window as any).SP_REACT;
++			if (!R) return null;
++			return R.createElement(
++				'div',
++				{ className: 'PanelSection', style: { marginBottom: '16px' } },
++				title
++					? R.createElement(
++							'div',
++							{
++								className: 'PanelSectionTitle',
++								style: { fontWeight: 'bold', marginBottom: '8px', fontSize: '12px', opacity: 0.7, textTransform: 'uppercase' },
++							},
++							title,
++						)
++					: null,
++				children,
++			);
++		};
++		api.PanelSectionRow ??= ({ children }: any) => {
++			const R = (window as any).SP_REACT;
++			return R ? R.createElement('div', { className: 'PanelSectionRow', style: { padding: '6px 0' } }, children) : null;
++		};
++	}
++
+ 	async loadMillennium() {
+ 		const steambrewClientModule = await import('./sharedjscontext/index');
+ 		const millenniumApiModule = await import('./millennium-api');
+@@ -34,6 +67,7 @@ class Bootstrap {
+ 
  		/** Set Auth Token */
  		Object.assign((window.MILLENNIUM_API ??= {}), steambrewClientModule, millenniumApiModule, localizationModule);
++		this.installPanelFallbacks();
  
-+const R = (window as any).SP_REACT;
-+if (R) {
-+(window as any).MILLENNIUM_API.PanelSection ??= ({ title, children }: any) =>
-+R.createElement(
-+'div',
-+{ className: 'PanelSection', style: { marginBottom: '16px' } },
-+title ? R.createElement('div', { className: 'PanelSectionTitle', style: { fontWeight: 'bold', marginBottom: '8px', fontSize: '12px', opacity: 0.7, textTransform: 'uppercase' } }, title) : null,
-+children,
-+);
-+(window as any).MILLENNIUM_API.PanelSectionRow ??= ({ children }: any) =>
-+R.createElement('div', { className: 'PanelSectionRow', style: { padding: '6px 0' } }, children);
-+}
-+
-+
  		/** send some diagnostics about the state of the frontend. it gets forwards to the MEP */
  		const apiEntries = Object.entries(window.MILLENNIUM_API);
  		const apiMissing = apiEntries.filter(([key, value]) => key !== 'pluginSelf' && (value === '' || value == null)).map(([key]) => key);
+@@ -125,6 +159,7 @@ class Bootstrap {
+ 		const localizationModule = await import('./localization');
+ 
+ 		window.MILLENNIUM_API = { ...millenniumApiModule, ...localizationModule };
++		this.installPanelFallbacks();
+ 
+ 		const browserUtils = await import('./browser-init');
+ 		await browserUtils.appendAccentColor();
+diff --git a/src/typescript/sdk/src/sharedjscontext/components/Panel.ts b/src/typescript/sdk/src/sharedjscontext/components/Panel.ts
+index 975ab2de..9ce85600 100644
+--- a/src/typescript/sdk/src/sharedjscontext/components/Panel.ts
++++ b/src/typescript/sdk/src/sharedjscontext/components/Panel.ts
+@@ -22,9 +22,20 @@ export interface PanelSectionRowProps {
+ const nativePanelSection = nativeInternal('PanelSection');
+ const [mod, legacyPanelSection] = nativePanelSection ? [undefined, undefined] : findModuleDetailsByExport((e: Export) => sourceOf(e).includes('.PanelSection'));
+ 
++const FallbackPanelSection: FC<PanelSectionProps> = ({ title, children }) =>
++	window.SP_REACT.createElement(
++		'div',
++		{ className: 'PanelSection', style: { marginBottom: '16px' } },
++		title ? window.SP_REACT.createElement('div', { className: 'PanelSectionTitle' }, title) : null,
++		children,
++	);
++
++const FallbackPanelSectionRow: FC<PanelSectionRowProps> = ({ children }) =>
++	window.SP_REACT.createElement('div', { className: 'PanelSectionRow', style: { padding: '6px 0' } }, children);
++
+ /** @component React Components */
+-export const PanelSection = (nativePanelSection ?? legacyPanelSection) as FC<PanelSectionProps>;
++export const PanelSection = (nativePanelSection ?? legacyPanelSection ?? FallbackPanelSection) as FC<PanelSectionProps>;
+ 
+ /** @component React Components */
+ export const PanelSectionRow = (nativeInternal('PanelSectionRow') ??
+-	(mod ? Object.values(mod).filter((exp: any) => !sourceOf(exp).includes('.PanelSection'))[0] : undefined)) as FC<PanelSectionRowProps>;
++	(mod ? Object.values(mod).filter((exp: any) => !sourceOf(exp).includes('.PanelSection'))[0] : undefined) ?? FallbackPanelSectionRow) as FC<PanelSectionRowProps>;

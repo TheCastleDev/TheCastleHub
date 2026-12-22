@@ -797,15 +797,15 @@ enum ProjectActions {
         }
     }
 
-    static func restoreSteamOriginal(_ project: HubProject) throws -> String {
+    static func restoreSteamOriginal(_ project: HubProject, launchAfter: Bool = true) throws -> String {
         try closeSteam()
         do {
             try removeMillenniumWrapper(using: project)
-            try launchSteam()
+            if launchAfter { try launchSteam() }
             let backup = steamBackupIsValid ? steamBackupPath : "no disponible"
-            return "Millennium quitado y Steam normal abierto. Steam nunca se modificó.\nBackup de seguridad: \(backup)"
+            return "Millennium quitado y Steam normal\(launchAfter ? " abierto" : ""). Steam nunca se modificó.\nBackup de seguridad: \(backup)"
         } catch {
-            try? launchSteam()
+            if launchAfter { try? launchSteam() }
             throw error
         }
     }
