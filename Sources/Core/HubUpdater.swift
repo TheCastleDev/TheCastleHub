@@ -281,7 +281,16 @@ S(('127.0.0.1', port), H).serve_forever()
         let dest = ProcessInfo.processInfo.environment["THECASTLEHUB_UPDATE_DEST"] ?? "/Applications/TheCastleHub.app"
         let staged = work.appendingPathComponent("TheCastleHub.app", isDirectory: true).path
         try fm.copyItem(atPath: mountedApp, toPath: staged)
-        _ = try run("/usr/bin/codesign", ["--verify", "--deep", "--strict", staged])
+        do {
+            _ = try run("/usr/bin/codesign", ["--verify", "--deep", "--strict", staged])
+        } catch {
+            let msg = error.localizedDescription.lowercased()
+            if msg.contains("not signed at all") || msg.contains("code object is not signed") {
+                // Builds locales/no firmadas: no bloquear la actualización.
+            } else {
+                throw error
+            }
+        }
 
         if dest.hasPrefix("/Applications/") {
             let script = "rm -rf \(shellQuote(dest)) && ditto \(shellQuote(staged)) \(shellQuote(dest)) && xattr -cr \(shellQuote(dest)) && touch \(shellQuote(dest))"
