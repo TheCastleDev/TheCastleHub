@@ -435,8 +435,8 @@ enum ProjectActions {
             do {
                 let release = try await HubUpdater.fetchLatestRelease()
                 let asset = HubUpdater.preferredDMGAsset(for: release)?.name ?? "ninguno"
-                log("GitHub release: \(release.tag_name) (asset: \(asset))")
-                if HubUpdater.isNewerRelease(release) { log("Hay update disponible.") } else { log("No hay update nuevo, pero la API respondió bien.") }
+                log("Manifiesto version.json: \(release.tag_name) (asset: \(asset))")
+                if HubUpdater.isNewerRelease(release) { log("Hay update disponible.") } else { log("No hay update nuevo, pero el manifiesto respondió bien.") }
             } catch {
                 log("ERROR comprobando update: \(error.localizedDescription)")
                 return ProjectTestResult(ok: false, summary: "Fallo al comprobar actualización", details: lines)

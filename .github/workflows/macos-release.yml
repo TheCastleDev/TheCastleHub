@@ -44,10 +44,49 @@ jobs:
           THECASTLEHUB_RELEASE_TAG: ${{ github.ref_name }}
           THECASTLEHUB_VERSION: ${{ github.ref_name }}
         run: ./build.sh
+      - name: Generate version.json (update manifest)
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import glob, hashlib, json, os, urllib.parse
+          repo = os.environ["REPO"]
+          tag = os.environ["RELEASE_TAG"]
+          dmgs = sorted(glob.glob("build/TheCastleHub-*.dmg"))
+          if not dmgs:
+              raise SystemExit("No se encontró ningún DMG en build/ para publicar.")
+          dmg = dmgs[0]
+          name = os.path.basename(dmg)
+          with open(dmg, "rb") as f:
+              digest = hashlib.sha256(f.read()).hexdigest()
+          base = f"https://github.com/{repo}/releases"
+          manifest = {
+              "tag_name": tag,
+              "name": f"TheCastleHub {tag}",
+              "html_url": f"{base}/tag/{tag}",
+              "body": "",
+              "draft": False,
+              "prerelease": False,
+              "sha256": digest,
+              "assets": [{
+                  "name": name,
+                  "browser_download_url": f"{base}/latest/download/{urllib.parse.quote(name)}",
+                  "sha256": digest,
+                  "size": os.path.getsize(dmg),
+              }],
+          }
+          with open("build/version.json", "w", encoding="utf-8") as f:
+              json.dump(manifest, f, indent=2, ensure_ascii=False)
+              f.write("\n")
+          print("version.json:", json.dumps(manifest, indent=2, ensure_ascii=False))
+          PY
       - uses: actions/upload-artifact@v7
         with:
           name: TheCastleHub-${{ github.ref_name }}-macOS-x86_64
-          path: build/TheCastleHub-*.dmg
+          path: |
+            build/TheCastleHub-*.dmg
+            build/version.json
           if-no-files-found: error
           retention-days: 30
       - name: Publish tagged release
@@ -61,4 +100,8 @@ jobs:
             echo "No se encontró ningún DMG en build/ para publicar." >&2
             exit 1
           fi
-          gh release create "$GITHUB_REF_NAME" "${dmgs[@]}" --title "TheCastleHub $GITHUB_REF_NAME" --generate-notes
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "${dmgs[@]}" build/version.json --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" "${dmgs[@]}" build/version.json --title "TheCastleHub $GITHUB_REF_NAME" --generate-notes
+          fi

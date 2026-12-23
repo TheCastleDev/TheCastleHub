@@ -17,6 +17,7 @@ fi
 
 RELEASE_TAG="${THECASTLEHUB_RELEASE_TAG:-${GITHUB_REF_NAME:-}}"
 BUILD_VERSION="${THECASTLEHUB_VERSION:-0.1}"
+UPDATE_MANIFEST_URL="${THECASTLEHUB_UPDATE_MANIFEST_URL:-https://github.com/TheCastleDev/TheCastleHub/releases/latest/download/version.json}"
 # Si viene tag tipo v1.2.3, úsalo como versión visible.
 if [[ -z "${THECASTLEHUB_VERSION:-}" && "$RELEASE_TAG" =~ ^v[0-9]+(\.[0-9]+)*([-.].*)?$ ]]; then
   BUILD_VERSION="${RELEASE_TAG#v}"
@@ -54,6 +55,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleVersion</key><string>1</string>
   <key>TheCastleHubBuild</key><string>$BUILD_COMMIT</string>
   <key>TheCastleHubReleaseTag</key><string>$RELEASE_TAG</string>
+  <key>TheCastleHubUpdateManifestURL</key><string>$UPDATE_MANIFEST_URL</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>NSHighResolutionCapable</key><true/>
 </dict>

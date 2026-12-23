@@ -1211,7 +1211,6 @@ index 625ac6a4..71f8f72b 100644
  		const steambrewClientModule = await import('./sharedjscontext/index');
  		const millenniumApiModule = await import('./millennium-api');
 @@ -34,6 +67,7 @@ class Bootstrap {
- 
  		/** Set Auth Token */
  		Object.assign((window.MILLENNIUM_API ??= {}), steambrewClientModule, millenniumApiModule, localizationModule);
 +		this.installPanelFallbacks();
@@ -1254,3 +1253,177 @@ index 975ab2de..9ce85600 100644
  export const PanelSectionRow = (nativeInternal('PanelSectionRow') ??
 -	(mod ? Object.values(mod).filter((exp: any) => !sourceOf(exp).includes('.PanelSection'))[0] : undefined)) as FC<PanelSectionRowProps>;
 +	(mod ? Object.values(mod).filter((exp: any) => !sourceOf(exp).includes('.PanelSection'))[0] : undefined) ?? FallbackPanelSectionRow) as FC<PanelSectionRowProps>;
+diff --git a/src/typescript/frontend/components/SteamComponents.tsx b/src/typescript/frontend/components/SteamComponents.tsx
+index 0c7801a3..7a7a6774 100644
+--- a/src/typescript/frontend/components/SteamComponents.tsx
++++ b/src/typescript/frontend/components/SteamComponents.tsx
+@@ -42,7 +42,7 @@ export const SettingsDialogSubHeader: React.FC<SettingsDialogSubHeaderProps> = (
+ 
+ export const Separator: React.FC = () => <div className={fieldClasses.StandaloneFieldSeparator} />;
+ 
+-export const DesktopTooltip = findModuleDetailsByExport(
++const nativeDesktopTooltip = findModuleDetailsByExport(
+ 	(m) =>
+ 		m?.toString?.()?.includes(`divProps`) &&
+ 		m?.toString?.()?.includes(`tooltipProps`) &&
+@@ -50,6 +50,14 @@ export const DesktopTooltip = findModuleDetailsByExport(
+ 		m?.toString?.()?.includes(`tool-tip-source`),
+ )?.[1];
+ 
++/** Si el chunk del tooltip aún no se cargó, envolver los children sin usar un
++ * tipo `undefined` (React error #130). */
++export const DesktopTooltip: React.FC<any> = (props) => {
++	const Tooltip = nativeDesktopTooltip ?? (window as any).MILLENNIUM_API?.DesktopTooltip;
++	if (Tooltip) return <Tooltip {...props} />;
++	return <>{props.children ?? null}</>;
++};
++
+ export const createWindowContext = findModuleDetailsByExport(
+ 	(m) =>
+ 		m?.toString?.()?.includes('current?.params.bNoInitialShow') &&
+diff --git a/src/typescript/frontend/components/ThemeEditor.tsx b/src/typescript/frontend/components/ThemeEditor.tsx
+index de3b19de..d8c2b7c8 100644
+--- a/src/typescript/frontend/components/ThemeEditor.tsx
++++ b/src/typescript/frontend/components/ThemeEditor.tsx
+@@ -43,6 +43,7 @@ import {
+ 	Field,
+ 	ErrorBoundary,
+ 	findModuleDetailsByExport,
++	refreshModules,
+ } from '@steambrew/sdk';
+ import { ConditionsStore, ICondition, SliderConfig, ThemeColorOption, ThemeItem } from '../types';
+ import { settingsClasses } from '../utils/classes';
+@@ -69,9 +70,50 @@ enum ConditionType {
+ 	Slider,
+ }
+ 
+-const SliderComponent = findModuleDetailsByExport(
+-	(m) => m?.prototype?.hasOwnProperty('BShouldTriggerHapticOnSnap') && m?.prototype?.hasOwnProperty('ComputeNormalizedValueForMousePosition'),
+-)[1];
++const findSteamSlider = () =>
++	findModuleDetailsByExport(
++		(m) => m?.prototype?.hasOwnProperty('BShouldTriggerHapticOnSnap') && m?.prototype?.hasOwnProperty('ComputeNormalizedValueForMousePosition'),
++	)[1];
++
++/**
++ * Steam carga el chunk con el slider de CommonUI de forma dinámica (Vite),
++ * después de que el SDK construyera su mapa de módulos. Resolverlo al render
++ * (refrescando el registro) evita pasar `undefined` como tipo de elemento a
++ * React — error minificado #130 al abrir los ajustes de Space Theme — y, si
++ * el chunk aún no está disponible, usa un range nativo funcional.
++ */
++const LazySliderComponent: React.FC<any> = (props) => {
++	const [Slider, setSlider] = useState<any>(() => findSteamSlider());
++
++	useEffect(() => {
++		if (Slider) return;
++		let active = true;
++		refreshModules().then(() => {
++			if (active) setSlider(findSteamSlider());
++		});
++		return () => {
++			active = false;
++		};
++	}, [Slider]);
++
++	if (Slider) return <Slider {...props} />;
++	const R = (window as any).SP_REACT;
++	if (!R) return null;
++	const min = props.min ?? 0;
++	const max = props.max ?? 100;
++	const step = props.step ?? 1;
++	return R.createElement('input', {
++		type: 'range',
++		className: 'MillenniumThemeSliderFallback',
++		min,
++		max,
++		step,
++		value: props.value ?? min,
++		onChange: (e: any) => props.onChange?.(Number(e.target.value)),
++		onMouseUp: (e: any) => props.onChangeComplete?.(Number(e.currentTarget.value)),
++		onTouchEnd: (e: any) => props.onChangeComplete?.(Number(e.currentTarget.value)),
++	});
++};
+ 
+ interface ThemeEditorProps {
+ 	theme: ThemeItem;
+@@ -168,7 +210,7 @@ export class RenderThemeEditor extends React.Component<ThemeEditorProps> {
+ 							{sliderValue}
+ 							{slider?.unit ?? ''}
+ 						</div>
+-						<SliderComponent
++						<LazySliderComponent
+ 							min={slider?.min ?? 0}
+ 							max={slider?.max ?? 100}
+ 							step={slider?.step ?? 1}
+diff --git a/src/typescript/sdk/src/sharedjscontext/module-registry.ts b/src/typescript/sdk/src/sharedjscontext/module-registry.ts
+index fb68d07b..57f5027a 100644
+--- a/src/typescript/sdk/src/sharedjscontext/module-registry.ts
++++ b/src/typescript/sdk/src/sharedjscontext/module-registry.ts
+@@ -185,6 +185,48 @@ async function initEsmModuleCache() {
+ 	}
+ }
+ 
++let isRefreshingModules = false;
++
++/**
++ * Steam carga parte de su UI (CommonUI, ErrorBoundary, Slider, ...) mediante
++ * imports dinámicos de Vite después de que Millennium haya inicializado el SDK.
++ * El registro de módulos se construyó una sola vez al arrancar, así que esos
++ * componentes quedan como `undefined` y React lanza el error minificado #130
++ * al abrir los ajustes del tema. Volver a escanear los recursos ya cargados
++ * permite resolverlos en el primer render sin recargar la UI.
++ */
++export async function refreshModules(): Promise<void> {
++	if (isRefreshingModules) return;
++	isRefreshingModules = true;
++	try {
++		const known = new Set(modules.keys());
++		const fresh = collectModuleUrls().filter((url) => {
++			try {
++				const name = new URL(url).pathname.split('/').pop() || '';
++				return !known.has(name) && !known.has(`${name}:`);
++			} catch {
++				return false;
++			}
++		});
++		for (const entry of await Promise.all(fresh.map(importChunk))) {
++			if (!entry) continue;
++			modules.set(entry.chunkName, entry.namespace);
++			for (const exportName of Object.keys(entry.namespace)) {
++				const exported = entry.namespace[exportName];
++				if (!isCjsThunk(exported)) continue;
++				try {
++					const resolved = exported();
++					if (resolved) modules.set(`${entry.chunkName}:${exportName}`, resolved);
++				} catch (e) {
++					logger.debug('Ignoring require error for chunk', entry.chunkName, exportName, e);
++				}
++			}
++		}
++	} finally {
++		isRefreshingModules = false;
++	}
++}
++
+ const hookInternals: Record<string, any> = {};
+ let hookExportsPresent = false;
+ 
+diff --git a/src/typescript/sdk/src/index.ts b/src/typescript/sdk/src/index.ts
+--- a/src/typescript/sdk/src/index.ts
++++ b/src/typescript/sdk/src/index.ts
+@@ -58,6 +58,14 @@
+ 			const R = (window as any).SP_REACT;
+ 			return R ? R.createElement('div', { className: 'PanelSectionRow', style: { padding: '6px 0' } }, children) : null;
+ 		};
++
++		/** Steam carga ErrorBoundary/BBCodeParser en un chunk dinámico de Vite; si el SDK
++		 * se inicializó antes, pasar `undefined` a React provoca el error #130. */
++		api.ErrorBoundary ??= ({ children }: any) => children ?? null;
++		api.BBCodeParser ??= ({ text, children }: any) => {
++			const R = (window as any).SP_REACT;
++			return R ? R.createElement('span', null, text ?? children ?? null) : null;
++		};
+ 	}
+ 
+ 	async loadMillennium() {

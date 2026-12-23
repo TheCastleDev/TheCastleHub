@@ -1,9 +1,12 @@
 import Foundation
 import AppKit
+import CryptoKit
 
 struct HubReleaseAsset: Decodable {
     let name: String
     let browser_download_url: String
+    let sha256: String?
+    let size: Int64?
 }
 
 struct HubRelease: Decodable {
@@ -13,6 +16,7 @@ struct HubRelease: Decodable {
     let body: String?
     let draft: Bool
     let prerelease: Bool
+    let sha256: String?
     let assets: [HubReleaseAsset]
 }
 
@@ -28,8 +32,13 @@ enum HubUpdateState: Equatable {
 
 enum HubUpdater {
     static let repo = "TheCastleDev/TheCastleHub"
-    static var apiBase: String = ProcessInfo.processInfo.environment["THECASTLEHUB_UPDATE_API_BASE"] ?? "https://api.github.com"
-    static var releasesAPI: String { "\(apiBase)/repos/\(repo)/releases/latest" }
+    /// URL fija de la última release (redirecciona al asset, sin usar api.github.com).
+    static let releasesLatestBase = "https://github.com/\(repo)/releases/latest/download"
+    /// Manifiesto publicado por el workflow como asset `version.json` en cada release.
+    /// Se puede apuntar a Cloudflare Pages/Netlify con THECASTLEHUB_UPDATE_MANIFEST_URL o Info.plist.
+    static var manifestURL: String = ProcessInfo.processInfo.environment["THECASTLEHUB_UPDATE_MANIFEST_URL"]
+        ?? (Bundle.main.object(forInfoDictionaryKey: "TheCastleHubUpdateManifestURL") as? String)
+        ?? "\(releasesLatestBase)/version.json"
 
     static func currentVersionString() -> String {
         let short = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0"
@@ -49,33 +58,34 @@ enum HubUpdater {
     }
 
     static func fetchLatestRelease() async throws -> HubRelease {
-        guard let url = URL(string: releasesAPI) else { throw URLError(.badURL) }
-        var req = URLRequest(url: url)
-        req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-        req.setValue("TheCastleHub/0.1", forHTTPHeaderField: "User-Agent")
-        let (data, resp) = try await URLSession.shared.data(for: req)
-        if let http = resp as? HTTPURLResponse {
-            if http.statusCode == 404 {
-                if let fallback = try await fetchLatestReleaseFromList() { return fallback }
-                throw NSError(domain: "HubUpdater", code: 404, userInfo: [NSLocalizedDescriptionKey: "No hay ninguna release publicada en GitHub para TheCastleHub todavía. Publica un tag v* para crearla."])
-            }
-            if http.statusCode >= 400 {
-                let body = String(data: data, encoding: .utf8) ?? ""
-                throw NSError(domain: "GitHub", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: "GitHub API \(http.statusCode): \(body)"])
-            }
+        var urlString = manifestURL
+        // Evita caché de CDN en github.com (los assets de release pueden cachearse unos minutos).
+        if let url = URL(string: urlString), url.host?.lowercased() == "github.com", url.query == nil {
+            urlString += "?t=\(Int(Date().timeIntervalSince1970))"
         }
-        return try JSONDecoder().decode(HubRelease.self, from: data)
-    }
-
-    private static func fetchLatestReleaseFromList() async throws -> HubRelease? {
-        guard let url = URL(string: "\(apiBase)/repos/\(repo)/releases?per_page=10") else { return nil }
+        guard let url = URL(string: urlString) else { throw URLError(.badURL) }
         var req = URLRequest(url: url)
-        req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
         req.setValue("TheCastleHub/0.1", forHTTPHeaderField: "User-Agent")
+        req.cachePolicy = .reloadIgnoringLocalCacheData
         let (data, resp) = try await URLSession.shared.data(for: req)
-        guard let http = resp as? HTTPURLResponse, http.statusCode < 400 else { return nil }
-        let releases = try JSONDecoder().decode([HubRelease].self, from: data)
-        return releases.first(where: { !$0.draft && !$0.prerelease }) ?? releases.first(where: { !$0.draft })
+        if let http = resp as? HTTPURLResponse, http.statusCode >= 400 {
+            let body = String(data: data, encoding: .utf8) ?? ""
+            let hint: String
+            if http.statusCode == 404 {
+                hint = "No se encontró version.json en \(manifestURL). Publica un tag v* para que el workflow genere y adjunte version.json y el DMG a la release."
+            } else {
+                hint = "No se pudo leer el manifiesto de actualizaciones (HTTP \(http.statusCode)) en \(manifestURL)."
+            }
+            let detail = body.isEmpty ? "" : " Respuesta: \(body.prefix(180))"
+            throw NSError(domain: "HubUpdater", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: hint + detail])
+        }
+        do {
+            return try JSONDecoder().decode(HubRelease.self, from: data)
+        } catch {
+            throw NSError(domain: "HubUpdater", code: 2, userInfo: [NSLocalizedDescriptionKey: "El manifiesto de actualizaciones tiene un formato inválido en \(manifestURL): \(error.localizedDescription)"])
+        }
     }
 
     static func isNewerRelease(_ release: HubRelease) -> Bool {
@@ -102,15 +112,45 @@ enum HubUpdater {
     static func testUpdateFlow() async -> (ok: Bool, log: String) {
         var lines: [String] = []
         func log(_ s: String) { lines.append(s) }
+        let realManifest = manifestURL
         do {
-            log("1) Comprobando release real en GitHub...")
-            let release = try await fetchLatestRelease()
-            log("   OK: release \(release.tag_name) visible. asset=\(preferredDMGAsset(for: release)?.name ?? "ninguno")")
-            guard let asset = preferredDMGAsset(for: release), let assetURL = URL(string: asset.browser_download_url) else {
-                return (false, lines.joined(separator: "\n") + "\nERROR: la release no tiene DMG instalable.")
+            log("1) Comprobando version.json de la última release (URL fija, sin API)...")
+            log("   URL: \(realManifest)")
+            let release: HubRelease
+            do {
+                release = try await fetchLatestRelease()
+                log("   OK: manifiesto leído. tag=\(release.tag_name) asset=\(preferredDMGAsset(for: release)?.name ?? "ninguno")")
+            } catch {
+                log("   AVISO: no se pudo leer el manifiesto real: \(error.localizedDescription)")
+                log("   Se continúa con test local del instalador (no prueba publicación remota).")
+                // fallback: usar el DMG local si existe
+                let localDMG = URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent("build/TheCastleHub-0.1.dmg")
+                guard FileManager.default.fileExists(atPath: localDMG.path) else {
+                    return (false, lines.joined(separator: "\n") + "\nERROR: tampoco hay DMG local en build/TheCastleHub-0.1.dmg para probar el instalador.")
+                }
+                let fallback = HubRelease(tag_name: "v0.0-test", name: "test", html_url: realManifest, body: "test local", draft: false, prerelease: false, sha256: nil, assets: [HubReleaseAsset(name: localDMG.lastPathComponent, browser_download_url: localDMG.absoluteString, sha256: nil, size: nil)])
+                return try await testInstallFlow(with: fallback, logLines: lines)
+            }
+            guard preferredDMGAsset(for: release) != nil else {
+                return (false, lines.joined(separator: "\n") + "\nERROR: el manifiesto no tiene DMG instalable.")
             }
 
-            log("2) Levantando API local de prueba (misma estructura que GitHub, update forzada)...")
+            return try await testInstallFlow(with: release, logLines: lines)
+        } catch {
+            log("ERROR: \(error.localizedDescription)")
+            return (false, lines.joined(separator: "\n"))
+        }
+    }
+
+    private static func testInstallFlow(with release: HubRelease, logLines: [String]) async throws -> (ok: Bool, log: String) {
+        var lines = logLines
+        func log(_ s: String) { lines.append(s) }
+        do {
+            guard let asset = preferredDMGAsset(for: release), let assetURL = URL(string: asset.browser_download_url) else {
+                return (false, lines.joined(separator: "\n") + "\nERROR: no hay DMG instalable.")
+            }
+
+            log("2) Levantando manifiesto local de prueba (misma estructura, update forzada)...")
             let work = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("TheCastleHub-update-test-\(UUID().uuidString)", isDirectory: true)
             try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
             defer { try? FileManager.default.removeItem(at: work) }
@@ -121,6 +161,11 @@ enum HubUpdater {
             }
             try FileManager.default.moveItem(at: tmp, to: dmgURL)
 
+            let dmgHash = try sha256OfFile(dmgURL)
+            // Conservar el SHA publicado (si existe) para que el test verifique también
+            // la comprobación real de integridad, en vez de recomputarlo y saltársela.
+            let manifestHash = (asset.sha256 ?? release.sha256)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let expectedHash = manifestHash?.isEmpty == false ? manifestHash! : dmgHash
             let payload: [String: Any] = [
                 "tag_name": release.tag_name,
                 "name": release.name ?? release.tag_name,
@@ -128,26 +173,27 @@ enum HubUpdater {
                 "body": "Test de actualización local",
                 "draft": false,
                 "prerelease": false,
+                "sha256": expectedHash,
                 "assets": [[
                     "name": asset.name,
-                    "browser_download_url": dmgURL.absoluteString
+                    "browser_download_url": dmgURL.absoluteString,
+                    "sha256": expectedHash
                 ]]
             ]
             let json = try JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted])
-            let latestPath = work.appendingPathComponent("latest.json")
+            let latestPath = work.appendingPathComponent("update.json")
             try json.write(to: latestPath)
 
             let py = """
 import json, http.server, socketserver, os, sys
 base = sys.argv[1]
 port = int(sys.argv[2])
-latest = open(os.path.join(base,'latest.json'),'rb').read()
+latest = open(os.path.join(base,'update.json'),'rb').read()
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
-        if self.path.endswith('/releases/latest'):
+        path = self.path.split('?', 1)[0]
+        if path.endswith('/update.json') or path.endswith('/version.json') or path == '/':
             self.send_response(200); self.send_header('Content-Type','application/json'); self.end_headers(); self.wfile.write(latest)
-        elif self.path.endswith('/releases?per_page=10'):
-            self.send_response(200); self.send_header('Content-Type','application/json'); self.end_headers(); self.wfile.write(b'['+latest+b']')
         else:
             self.send_response(404); self.end_headers()
     def log_message(self, fmt, *args): pass
@@ -158,32 +204,57 @@ S(('127.0.0.1', port), H).serve_forever()
             let pyPath = work.appendingPathComponent("srv.py")
             try py.write(to: pyPath, atomically: true, encoding: .utf8)
             let port = Int.random(in: 18100...18999)
+            // /usr/bin/python3 en macOS es un shim que invoca xcodebuild -find python3
+            // y puede tardar >1 s en arrancar; preferir un binario real si existe.
+            let pythonPath = ["/usr/local/bin/python3", "/opt/homebrew/bin/python3", "/usr/bin/python3"]
+                .first { FileManager.default.isExecutableFile(atPath: $0) } ?? "/usr/bin/python3"
             let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+            proc.executableURL = URL(fileURLWithPath: pythonPath)
             proc.arguments = [pyPath.path, work.path, String(port)]
             try proc.run()
-            defer { proc.terminate() }
-            try await Task.sleep(nanoseconds: 400_000_000)
+            defer { if proc.isRunning { proc.terminate() } }
 
-            let oldBase = apiBase
+            let probeConfig = URLSessionConfiguration.ephemeral
+            probeConfig.timeoutIntervalForRequest = 0.4
+            probeConfig.timeoutIntervalForResource = 0.4
+            let probe = URLSession(configuration: probeConfig)
+            defer { probe.invalidateAndCancel() }
+            let probeURL = URL(string: "http://127.0.0.1:\(port)/version.json")!
+            var serverReady = false
+            for _ in 0..<20 {
+                do {
+                    let (_, response) = try await probe.data(from: probeURL)
+                    if let http = response as? HTTPURLResponse, http.statusCode == 200 {
+                        serverReady = true
+                        break
+                    }
+                } catch {
+                    try await Task.sleep(nanoseconds: 200_000_000)
+                }
+            }
+            guard serverReady else {
+                return (false, lines.joined(separator: "\n") + "\nERROR: el servidor local de prueba no respondió a tiempo (\(pythonPath)).")
+            }
+
+            let oldManifest = manifestURL
             let oldForce = ProcessInfo.processInfo.environment["THECASTLEHUB_UPDATE_FORCE_INSTALL"]
             let oldDest = ProcessInfo.processInfo.environment["THECASTLEHUB_UPDATE_DEST"]
             let oldNoRelaunch = ProcessInfo.processInfo.environment["THECASTLEHUB_UPDATE_NO_RELAUNCH"]
-            apiBase = "http://127.0.0.1:\(port)"
+            manifestURL = "http://127.0.0.1:\(port)/update.json"
             setenv("THECASTLEHUB_UPDATE_FORCE_INSTALL", "1", 1)
             let dest = work.appendingPathComponent("TheCastleHub.app").path
             setenv("THECASTLEHUB_UPDATE_DEST", dest, 1)
             setenv("THECASTLEHUB_UPDATE_NO_RELAUNCH", "1", 1)
             defer {
-                apiBase = oldBase
+                manifestURL = oldManifest
                 if let oldForce { setenv("THECASTLEHUB_UPDATE_FORCE_INSTALL", oldForce, 1) } else { unsetenv("THECASTLEHUB_UPDATE_FORCE_INSTALL") }
                 if let oldDest { setenv("THECASTLEHUB_UPDATE_DEST", oldDest, 1) } else { unsetenv("THECASTLEHUB_UPDATE_DEST") }
                 if let oldNoRelaunch { setenv("THECASTLEHUB_UPDATE_NO_RELAUNCH", oldNoRelaunch, 1) } else { unsetenv("THECASTLEHUB_UPDATE_NO_RELAUNCH") }
             }
 
-            log("3) Consultando API local...")
+            log("3) Consultando manifiesto local...")
             let mock = try await fetchLatestRelease()
-            log("   OK: API local responde tag=\(mock.tag_name)")
+            log("   OK: manifiesto local responde tag=\(mock.tag_name)")
             guard isNewerRelease(mock) else {
                 return (false, lines.joined(separator: "\n") + "\nERROR: la release mock no se consideró actualizable.")
             }
@@ -249,7 +320,7 @@ S(('127.0.0.1', port), H).serve_forever()
 
     static func downloadAndInstall(release: HubRelease) async throws -> String {
         guard let asset = preferredDMGAsset(for: release), let assetURL = URL(string: asset.browser_download_url) else {
-            throw NSError(domain: "HubUpdater", code: 1, userInfo: [NSLocalizedDescriptionKey: "La release \(release.tag_name) no tiene un DMG descargable. Sube un asset .dmg a la release de GitHub."])
+            throw NSError(domain: "HubUpdater", code: 1, userInfo: [NSLocalizedDescriptionKey: "La release \(release.tag_name) no tiene un DMG descargable. Publica un tag v* para que el workflow genere version.json y el DMG."])
         }
 
         let fm = FileManager.default
@@ -266,6 +337,13 @@ S(('127.0.0.1', port), H).serve_forever()
                 throw NSError(domain: "HubUpdater", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: "No se pudo descargar la actualización (HTTP \(http.statusCode))."])
             }
             try fm.moveItem(at: tmp, to: dmgURL)
+        }
+
+        if let expected = asset.sha256 ?? release.sha256, !expected.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let actual = try sha256OfFile(dmgURL)
+            guard actual.lowercased() == expected.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else {
+                throw NSError(domain: "HubUpdater", code: 3, userInfo: [NSLocalizedDescriptionKey: "El SHA-256 del DMG no coincide con version.json (esperado \(expected.prefix(16))…, obtenido \(actual.prefix(16))…). Instalación cancelada."])
+            }
         }
 
         let mountPoint = work.appendingPathComponent("mnt", isDirectory: true).path
@@ -315,6 +393,17 @@ S(('127.0.0.1', port), H).serve_forever()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
             NSApp.terminate(nil)
         }
+    }
+
+    private static func sha256OfFile(_ url: URL) throws -> String {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        while true {
+            guard let chunk = try handle.read(upToCount: 1024 * 1024), !chunk.isEmpty else { break }
+            hasher.update(data: chunk)
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
     private static func shellQuote(_ s: String) -> String {
